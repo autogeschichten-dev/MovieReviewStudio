@@ -579,11 +579,10 @@ def grow_picture(body, originals, needed, movie, analysis, min_gap, script):
     def supported(clip):
         return not script or any(a <= clip.start < clip.end <= b for a, b in permitted)
 
-    candidates = [c for c in getattr(analysis, "candidates", ()) if not c.production_card and supported(c)
-                  and not any(overlaps(c, old) or (c.shot is not None and c.shot == old.shot) for old in sources)]
+    candidates = [c for c in unused_picture(analysis, sources) if 0 < c.frames <= 5 * fps and supported(c)]
     result = list(body)
     for clip in sorted(candidates, key=lambda c: (-c.score, c.start)):
-        if any(overlaps(clip, item) or (clip.shot is not None and clip.shot == item.shot) for item in result):
+        if any(reuses_picture(clip, item) for item in result):
             continue
         placements = []
         for index in range(len(result) + 1):
@@ -609,6 +608,35 @@ def grow_picture(body, originals, needed, movie, analysis, min_gap, script):
     return result
 
 
+def reuses_picture(clip, used):
+    return overlaps(clip, used) or (clip.shot is not None and any(
+        clip.shot == piece.shot for piece in used.picture or (used,)))
+
+
+def unused_picture(analysis, reserved):
+    return (clip for clip in getattr(analysis, "candidates", ())
+            if not clip.production_card and not clip.movie_audio and not clip.gap
+            and not any(reuses_picture(clip, used) for used in reserved))
+
+
+def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap):
+    """Redistribute ordinary picture through the existing strict chronological route."""
+    from .planning import Shot, longest_route
+
+    protected = [clip for clip in body if clip.locked or clip.role]
+    if protected != sorted(protected, key=lambda clip: clip.start):
+        return body
+    anchors = [*opening, *protected, *ending]
+    if anchors != sorted(anchors, key=lambda clip: clip.start):
+        return body
+    candidates = (clip for clip in unused_picture(analysis, [*originals, *protected])
+                  if 0 < clip.frames <= 5 * movie.fps)
+    pool = {str(clip.start): Shot(str(clip.start), clip, "", 0, "") for clip in candidates}
+    route = longest_route(pool, anchors, movie.fps, min_gap)
+    rebuilt = [clip for clip, _ in route if not clip.movie_audio]
+    return max((body, rebuilt), key=lambda clips: sum(clip.frames for clip in clips))
+
+
 def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=()):
     """Fit picture first, then insert original audio only at verified narration pauses."""
     from .narration import section_blocks
@@ -618,7 +646,6 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
     if notices is None:
         notices = []
     fps = movie.fps
-    total = narration_frames(recording, fps)
     quiet = voiced_cues(quiet_ranges(recording), cues)
     clips = [*clips, *restored]
     opening = [c for c in clips if c.movie_audio and c.role == "Opening"]
@@ -639,6 +666,9 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
         join_at = None
         source_frames += clip.frames
     original = [*opening, *(group for group, _ in groups), *ending]
+    original_frames = sum(clip.frames for clip in original)
+    picture_target = adaptive_frames(clips, fps, recording.frames)
+    total = picture_target - original_frames
     conflicts = [c for c in body if any(overlaps(c, group) for group in original)]
     free = [c for c in body if c not in conflicts]
     while opening and free and adjacent_conflict(opening[-1], free[0], fps, min_gap):
@@ -654,8 +684,18 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
         progress(note)
     available = sum(clip.frames for clip in body)
     if available < total:
+        progress(f"Picture budget: {float(picture_target / fps):.3f} s including original audio. "
+                 f"Adding {float((total - available) / fps):.3f} s of narrated picture…")
         body = grow_picture(body, original, total - available, movie, analysis, min_gap, script)
         expanded = sum(clip.frames for clip in body)
+        if expanded < total and not any(clip.highlight for clip in original):
+            if script:
+                body = grow_picture(body, original, total - expanded, movie, analysis, min_gap, ())
+                expanded = sum(clip.frames for clip in body)
+            if expanded < total:
+                progress("Redistributing narrated picture across unused cached cuts…")
+                body = rebuild_picture(body, original, opening, ending, movie, analysis, min_gap)
+                expanded = sum(clip.frames for clip in body)
         if expanded < total:
             raise ValueError(f"Narration needs {float(total / fps):.3f} s of picture. "
                              f"{float(expanded / fps):.3f} s could be placed using the selected picture and eligible cached cuts.")
@@ -672,7 +712,9 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
             amount = finish - narrated
             if sum(clip.frames for clip in items) < amount:
                 raise ValueError("This script section does not have enough picture for its recorded duration.")
-            picture.extend(fit_run(items, amount, picture[-1] if picture else None, movie, analysis, cache, min_gap))
+            previous = picture[-1] if picture else opening[-1] if opening else None
+            following = ending[0] if finish == total and ending else None
+            picture.extend(fit_run(items, amount, previous, movie, analysis, cache, min_gap, following=following))
             narrated = finish
         if narrated != total:
             raise ValueError("The fitted picture does not cover the recording.")
@@ -712,7 +754,7 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
     return result, sections, schedule, length, aligned
 
 
-def fit_run(run, frames, previous, movie, analysis, cache, min_gap):
+def fit_run(run, frames, previous, movie, analysis, cache, min_gap, *, following=None):
     remaining = sum(c.frames for c in run) - frames
     edits = list(run)
     for index in range(len(edits) - 1, -1, -1):
@@ -721,12 +763,15 @@ def fit_run(run, frames, previous, movie, analysis, cache, min_gap):
         clip = edits[index]
         if clip.locked or clip.role:
             continue
+        left = edits[index - 1] if index else previous
+        right = edits[index + 1] if index + 1 < len(edits) else following
         if clip.frames > remaining:
-            edits[index] = resized(movie, analysis, clip, clip.start, clip.end - remaining, cache)
+            trimmed = resized(movie, analysis, clip, clip.start, clip.end - remaining, cache)
+            if any(neighbor and adjacent_conflict(neighbor, trimmed, movie.fps, min_gap) for neighbor in (left, right)):
+                continue
+            edits[index] = trimmed
             remaining = 0
             break
-        left = edits[index - 1] if index else previous
-        right = edits[index + 1] if index + 1 < len(edits) else None
         if left and right and adjacent_conflict(left, right, movie.fps, min_gap):
             continue
         edits.pop(index)

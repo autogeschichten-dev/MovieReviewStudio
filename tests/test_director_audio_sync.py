@@ -1,4 +1,5 @@
 """AI Director → three-part Voice-over Manager → frame-exact FFmpeg export."""
+from dataclasses import replace
 from fractions import Fraction
 import json
 import os
@@ -19,7 +20,7 @@ from movie_review_studio.analysis import (
     Analysis, atomic_json, cutaway_without_visible_speaker, make_clip, observed_face, signature,
 )
 from movie_review_studio.media import Media, ffmpeg, inspect
-from movie_review_studio.model import Clip, timeline_entries
+from movie_review_studio.model import Clip, timeline_entries, validate
 from movie_review_studio.render import RATE
 from movie_review_studio.smart import AudioEvidence
 
@@ -45,6 +46,21 @@ class SectionBudgetTests(TestCase):
         self.assertEqual(report["fallback_result"], "complete")
         self.assertEqual(report["achievable_seconds"], report["required_seconds"])
         self.assertGreaterEqual(report["compatible_fragment_pairs"], 2)
+
+    def test_rebuild_recovers_capacity_when_local_insertion_is_blocked(self):
+        movie = SimpleNamespace(fps=Fraction(1), has_audio=True)
+        def clip(start, role=""):
+            return Clip(start, start + 4, 1, (), (), (), shot=start, original=bool(role), role=role)
+        opening, ending = clip(0, "Opening"), clip(54, "Ending")
+        originals = [opening, ending]
+        body = [clip(12), clip(34)]
+        cached = [clip(start) for start in (9, 18, 27, 36, 45)]
+        analysis = Analysis(60, 0, [*originals, *body, *cached])
+        local = adaptive.grow_picture(body, originals, 12, movie, analysis, 5, ())
+        self.assertLess(sum(c.frames for c in local), 20)
+        rebuilt = adaptive.rebuild_picture(local, originals, [opening], [ending], movie, analysis, 5)
+        self.assertEqual(rebuilt, cached)
+        validate([opening, *rebuilt, ending], movie.fps, analysis.frames, min_gap=5)
 
     def test_later_slots_are_evaluated_when_earlier_slots_have_no_valid_picture(self):
         movie = SimpleNamespace(fps=Fraction(1), has_audio=True)
@@ -93,15 +109,15 @@ class DirectorAudioSyncTests(TestCase):
                     frame[:8, bit * 11:(bit + 1) * 11] = 238 if (shot >> bit) & 1 else 16
                 stream.write(frame.tobytes())
                 fingerprint = signature(cv2.resize(frame, (320, 180)))
-                candidates.append(make_clip(96 * shot, [fingerprint] * 96, 1.0, shot))
+                candidates.append(make_clip(119 * shot, [fingerprint] * 119, 1.0, shot))
         source = root / "fractional-source.mp4"
-        seconds = float(Fraction(1324 * 96, 1) / fps)
+        seconds = float(Fraction(1324 * 119, 1) / fps)
         ffmpeg("-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", "128x72",
-               "-framerate", "250/1001", "-i", str(raw),
-               "-f", "lavfi", "-i", rf"aevalsrc=0.20*sin(2*PI*(330+37*mod(floor(t*250/1001)\,11))*t):s={RATE}:d={seconds}",
+               "-framerate", "24000/119119", "-i", str(raw),
+               "-f", "lavfi", "-i", rf"aevalsrc=0.20*sin(2*PI*(330+37*mod(floor(t*24000/119119)\,11))*t):s={RATE}:d={seconds}",
                "-vf", f"fps={fps}", "-c:v", "libx264", "-preset", "ultrafast",
-               "-threads", "2", "-g", "96", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
-        return source, Analysis(1324 * 96, 0, candidates, tuple(c.start for c in candidates))
+               "-threads", "2", "-g", "119", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
+        return source, Analysis(1324 * 119, 0, candidates, tuple(c.start for c in candidates))
 
     def test_cached_director_then_voice_manager_and_decoded_export(self):
         from PySide6.QtCore import QThreadPool
@@ -181,11 +197,33 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
                 application.processEvents()
                 self.assertTrue(studio.script)
-                selected = [(clip.start, clip.end) for clip in studio.clips if clip.movie_audio]
-                self.assertEqual(len(selected), 5)
+                # Match the reported draft: 19,181 narrated frames plus five
+                # full 119-frame native-audio clips, with no unused script ranges.
+                draft = []
+                room = 19181
+                for clip in studio.clips:
+                    if clip.movie_audio:
+                        parent = analysis.candidates[clip.shot]
+                        draft.append(replace(parent, original=True, role=clip.role))
+                    elif room:
+                        last = clip.start + min(clip.frames, room)
+                        draft.append(adaptive.resized(movie, analysis, clip, clip.start, last, root))
+                        room -= draft[-1].frames
+                self.assertEqual(room, 0)
+                studio.clips = draft
+                body = [clip for clip in draft if not clip.movie_audio]
+                reserved = [clip for clip in draft if clip.movie_audio]
+                studio.script = [replace(section, evidence=tuple((clip.start, clip.end, text)
+                                         for clip in body for first, last, text in section.evidence
+                                         if first <= clip.start < clip.end <= last), alternatives=())
+                                 for section in studio.script]
+                validate(draft, movie.fps, analysis.frames)
+                self.assertEqual(sum(clip.frames for clip in draft), 19776)
+                self.assertEqual(adaptive.grow_picture(body, reserved, 555, movie, analysis, 5, studio.script), body)
+                selected = [(clip.start, clip.end) for clip in reserved]
                 self.assertEqual(len(set(selected)), 5)
-                self.assertEqual(selected[0], (studio.clips[0].start, studio.clips[0].end))
-                self.assertEqual(selected[-1], (studio.clips[-1].start, studio.clips[-1].end))
+                self.assertEqual(selected[0], (draft[0].start, draft[0].end))
+                self.assertEqual(selected[-1], (draft[-1].start, draft[-1].end))
                 parts = []
                 for i, duration in enumerate((203.25, 202.5, 414.383)):
                     path = root / f"voice-{i}.wav"
@@ -208,6 +246,8 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertTrue(all(not c.highlight and not c.picture for c in originals))
                 self.assertTrue(all(c.frames / movie.fps <= 5 for c in studio.clips))
                 self.assertEqual(studio.validation_report()["violations"], [])
+                self.assertEqual(sum(c.frames for c in studio.clips if not c.movie_audio), 19736)
+                self.assertEqual(len({c.shot for c in studio.clips}), len(studio.clips))
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     studio.export()
@@ -215,11 +255,12 @@ class DirectorAudioSyncTests(TestCase):
             expected_duration = (adaptive.narration_frames(studio.voice_recording, movie.fps)
                                  + sum(clip.frames for clip in originals)) / movie.fps
             self.assertAlmostEqual(exported.duration, float(expected_duration), delta=1 / movie.fps)
+            self.assertAlmostEqual(exported.duration, 847.949, delta=1 / movie.fps)
             raw_picture = ffmpeg("-i", str(out), "-an", "-vf", "scale=128:72,crop=128:1:0:4:exact=1",
                                   "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
             picture = np.frombuffer(raw_picture, dtype=np.uint8).reshape(-1, 128, 3)
             ids = sum((picture[:, bit * 11 + 5, 0] > 128).astype(int) << bit for bit in range(11))
-            np.testing.assert_array_equal(ids, [frame // 96 for entry in timeline_entries(studio.clips, movie.fps)
+            np.testing.assert_array_equal(ids, [frame // 119 for entry in timeline_entries(studio.clips, movie.fps)
                                                for frame in range(entry.segment.start, entry.segment.end)])
             raw = ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1", binary=True)
             signal = np.frombuffer(raw, dtype="<i2")
@@ -237,7 +278,7 @@ class DirectorAudioSyncTests(TestCase):
                     first = round((seconds + .25) * 8000)
                     spectrum = np.abs(np.fft.rfft(signal[first:first + 4000] * fft_window))
                     if clip.movie_audio:
-                        source_hz = 330 + 37 * ((clip.start // 96) % 11)
+                        source_hz = 330 + 37 * ((clip.start // 119) % 11)
                         self.assertLessEqual(abs(np.argmax(spectrum) * 2 - source_hz), 2)
                         self.assertLess(spectrum[550], spectrum.max() * .03)
                     elif spectrum[550] > 10000:

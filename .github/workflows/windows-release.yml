@@ -212,6 +212,8 @@ jobs:
             title="Movie Review Studio V3.4.6 — Original Audio Chain Recovery"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.7" ]]; then
             title="Movie Review Studio V3.4.7 — Native Movie Audio"
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.8" ]]; then
+            title="Movie Review Studio V3.4.8 — Adaptive Duration Fix"
           fi
           gh release create "$RELEASE_TAG" "$ZIP_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
