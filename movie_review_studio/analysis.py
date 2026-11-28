@@ -247,9 +247,122 @@ def source_fragment(media, analysis, start, end, cache):
         media, analysis, start, end, cache=cache, candidate=parent)
 
 
+def picture_chain(media, analysis, start, end, cache, nearby, synchronous, screened,
+                  observations, detector, min_gap, evaluated, report):
+    """Find an exact frame count with timestamp-locked picture and screened cutaways."""
+    from collections import Counter
+    from math import ceil
+    from .model import cut_issue, source_gap
+
+    required = end - start
+    fps = media.fps
+    counts = Counter()
+    separation = ceil(max(5, min_gap) * fps)
+    minimum = max(1, round(float(fps) * .40))
+    cutaways = []
+    if evaluated is not None:
+        evaluated.update((c.start, c.end) for c in synchronous)
+    for candidate in nearby:
+        key = candidate.start, candidate.end
+        if evaluated is not None:
+            evaluated.add(key)
+        if key not in screened:
+            screened[key] = cutaway_without_visible_speaker(
+                media, candidate, detector, face=observed_face(observations.get(candidate.start, {})),
+                diagnose=True)
+        status = screened[key]
+        counts[str(status)] += 1
+        if status in (True, "faceless", "silent_face"):
+            cutaways.append(candidate)
+            if len(cutaways) == 18:
+                break
+
+    # Exact source slices are their own graph nodes. Recompute trimmed fingerprints
+    # before accepting an edge, then reuse that result when another route visits it.
+    slices = {}
+    edges = {}
+    longest = 0
+    visits = 0
+    limit = 640
+    nodes = set()
+    failures = set()
+
+    def find(picture, cursor):
+        nonlocal longest, visits
+        longest = max(longest, cursor)
+        if cursor == required:
+            return tuple(picture)
+        state = (cursor, picture[-1] if picture else None, frozenset(c.shot for c in picture))
+        if state in failures or visits >= limit:
+            return None
+        visits += 1
+        timestamp = start + cursor
+        aligned = [c for c in synchronous if c.start <= timestamp < c.end]
+        for candidate in (*aligned, *cutaways):
+            if candidate.shot in state[2]:
+                continue
+            first = timestamp if candidate in aligned else candidate.start
+            maximum = min(candidate.end - first, required - cursor, int(MAX_CLIP_SECONDS * fps))
+            if maximum < minimum:
+                continue
+            # Try a full fragment, or finish at a source cut so the next piece
+            # can use its own sound. A final fragment may be shorter by any amount.
+            lengths = {maximum, *(c.start - timestamp for c in synchronous
+                                  if 0 < c.start - timestamp < maximum)}
+            lengths.update(c.start - first - separation for c in cutaways
+                           if 0 < c.start - first - separation < maximum)
+            if 0 < required - cursor - maximum < minimum:
+                lengths.add(required - cursor - minimum)
+            for length in sorted(lengths, reverse=True):
+                if length < minimum or 0 < required - cursor - length < minimum:
+                    continue
+                last = first + length
+                key = first, last, candidate.shot
+                if picture and source_gap(picture[-1], replace(candidate, start=first, end=last)) < separation:
+                    edges.setdefault(((picture[-1].start, picture[-1].end, picture[-1].shot), key), "source_gap")
+                    continue
+                if key not in slices:
+                    if (first, last) == (candidate.start, candidate.end):
+                        slices[key] = candidate
+                    else:
+                        slices[key] = fingerprint_highlight(
+                            media, analysis, first, last, cache=cache, candidate=candidate)
+                piece = slices[key]
+                nodes.add(key)
+                if picture:
+                    previous = state[1]
+                    edge = (previous.start, previous.end, previous.shot), key
+                    if edge not in edges:
+                        edges[edge] = cut_issue(previous, piece, fps, min_gap)
+                    if edges[edge]:
+                        continue
+                found = find([*picture, piece], cursor + length)
+                if found:
+                    return found
+        failures.add(state)
+        return None
+
+    chain = find([], 0)
+    accepted = sum(reason is None for reason in edges.values())
+    report.update(
+        fallback_result="complete" if chain else "graph_limit" if visits >= limit else
+        "no_verified_picture" if not cutaways and not synchronous else "no_complete_compatible_chain",
+        semantic_screen=dict(counts), semantic_screened_candidates=sum(counts.values()),
+        semantic_eligible_cutaways=len(cutaways), missing_face_evidence=counts["missing_face_evidence"],
+        valid_individual_fragments=len({(c.start, c.end) for c in (*synchronous, *cutaways)}),
+        fragment_pairs_considered=len(edges),
+        pairs_after_source_separation=sum(reason != "source_gap" for reason in edges.values()),
+        compatible_fragment_pairs=accepted,
+        incompatible_pairs=dict(Counter(reason for reason in edges.values() if reason)),
+        examined_slices=len(nodes), longest_chain_frames=longest, required_frames=required,
+        achievable_seconds=float(longest / fps), required_seconds=float(required / fps),
+    )
+    return chain
+
+
 def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, screened=None, *,
                       rejected=None, related=(), picture_index=None, observations=None, evaluated=None,
-                      visual_context=None):
+                      visual_context=None, fallback=False, chain_report=None):
     from collections import Counter
     from .model import cut_issue
     if rejected is None:
@@ -261,6 +374,8 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
     media = replace(media, offset=analysis.offset)
     anchor = None
     nearby = []
+    synchronous = []
+    remaining = Counter()
     observations = observations or {}
     if picture_index is None:
         ordered = sorted(analysis.candidates, key=lambda clip: clip.start)
@@ -293,12 +408,20 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
         candidate = ordered[index]
         distance = max(0, start - candidate.end, candidate.start - end)
         grounded = index in contextual or any(a < candidate.end and candidate.start < b for a, b in related)
+        if not 0 < candidate.frames <= int(MAX_CLIP_SECONDS * fps):
+            rejected["invalid_fragment_duration"] += 1
+            continue
+        remaining["duration"] += 1
+        remaining["not_production_card"] += int(not candidate.production_card)
+        remaining["known_source_shot"] += int(not candidate.production_card and candidate.shot is not None)
         if candidate.production_card:
             rejected["production_card"] += 1
         elif candidate.shot is None:
             rejected["unknown_shot"] += 1
         elif any(overlaps(candidate, clip) for clip in reserved):
             rejected["reserved_picture"] += 1
+        elif fallback and candidate.start < end and start < candidate.end:
+            synchronous.append(candidate)
         elif candidate.start <= start < candidate.end:
             anchor = fragment(candidate, start, min(end, candidate.end))
         elif candidate.start < end and candidate.end > start:
@@ -309,6 +432,19 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
             nearby.append((distance, grounded, candidate))
     nearby.sort(key=lambda row: (row[0], not row[1], -row[2].frames, -row[2].score, row[2].start))
     detector = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+    if chain_report is not None:
+        chain_report.update(indexed_candidates=len(indices), individual_filters=dict(remaining),
+                            technical_candidates=len(nearby) + len(synchronous) + int(anchor is not None))
+    if fallback:
+        chain_report = chain_report if chain_report is not None else {}
+        context = [c for distance, grounded, c in nearby if distance <= 45 * fps or grounded][:48]
+        chain_report.update(context_candidates=len(context), synchronous_candidates=len(synchronous))
+        chain = picture_chain(media, analysis, start, end, cache, context, synchronous, screened,
+                              observations, detector, min_gap, evaluated, chain_report)
+        if chain:
+            return chain
+        raise ValueError(f"No verified picture chain for this audio passage ({chain_report['fallback_result']}). "
+                         f"Placed {chain_report['longest_chain_frames']} of {needed} required frames.")
     for seconds in (45, 90, 180):
         pool = [c for distance, grounded, c in nearby
                 if distance <= seconds * fps or grounded and seconds == 180][:96]
@@ -366,7 +502,8 @@ def fingerprint_highlight(media: Media, analysis: Analysis, start: int, end: int
                           cache: Path | None = None, cuts: tuple[int, ...] | None = None,
                           role: str = "", candidate: Clip | None = None, picture=None,
                           reserved=(), min_gap=5, screened=None, rejected=None, related=(),
-                          picture_index=None, observations=None, evaluated=None, visual_context=None) -> Clip:
+                          picture_index=None, observations=None, evaluated=None, visual_context=None,
+                          fallback=False, chain_report=None) -> Clip:
     if candidate:
         if not candidate.start <= start < end <= candidate.end:
             raise ValueError("A fragment must stay inside its analyzed source shot.")
@@ -382,7 +519,8 @@ def fingerprint_highlight(media: Media, analysis: Analysis, start: int, end: int
                 bisect_right(analysis.shot_starts, point) for point in (start, *legacy_cuts)))
         fragments = (highlight_picture(media, analysis, start, end, cache, reserved, min_gap, screened,
                                        rejected=rejected, related=related, picture_index=picture_index,
-                                       observations=observations, evaluated=evaluated, visual_context=visual_context) if picture is None
+                                       observations=observations, evaluated=evaluated, visual_context=visual_context,
+                                       fallback=fallback, chain_report=chain_report) if picture is None
                      else tuple(Clip(row[0], row[1], 0, (), (), (), gap=True) if len(row) > 2 and row[2]
                                 else source_fragment(media, analysis, row[0], row[1], cache) for row in picture))
         clip = replace(clip, picture=fragments)

@@ -312,6 +312,10 @@ class Studio(QMainWindow):
         self.length.setRange(1, 30)
         self.length.setValue(12)
         self.length.setSuffix(" s")
+        self.highlight_role = QComboBox()
+        self.highlight_role.addItems(["Highlight", "Opening", "Ending"])
+        self.highlight_role.setToolTip("Choose the section to recover, then select the soundtrack start and length.")
+        highlights.addWidget(self.highlight_role, 3, 0, 1, 4)
         highlights.addWidget(QLabel("Original-audio highlights"), 0, 0, 1, 2)
         highlights.addWidget(self.highlight_list, 0, 2, 1, 2)
         highlights.addWidget(self.button("Use source playhead", self.capture_start), 1, 0)
@@ -1550,7 +1554,10 @@ class Studio(QMainWindow):
         return index
 
     def add_highlight(self):
-        if sum(c.role not in {"Opening", "Ending"} for c in self.highlights) >= 3:
+        role = self.highlight_role.currentText()
+        if role in {"Opening", "Ending"} and any(c.role == role for c in self.highlights):
+            raise ValueError(f"Select the existing {role.lower()} and choose Replace.")
+        if role == "Highlight" and sum(c.role not in {"Opening", "Ending"} for c in self.highlights) >= 3:
             raise ValueError("A review can contain up to three highlights.")
         self.read_highlight(None)
 
@@ -1560,7 +1567,7 @@ class Studio(QMainWindow):
     def read_highlight(self, index):
         self.require_movie(True)
         start = round(parse_time(self.start_time.text()) * self.movie.fps)
-        role = self.highlights[index].role if index is not None else ""
+        role = self.highlights[index].role if index is not None else self.highlight_role.currentText()
         low, high = (1, 30) if role in {"Opening", "Ending"} else (1, 15) if role == "Highlight" else (10, 15)
         end = start + max(math.ceil(low * self.movie.fps), min(int(high * self.movie.fps), round(self.length.value() * self.movie.fps)))
         self.read_highlight_range(index, start, end)
@@ -1569,12 +1576,18 @@ class Studio(QMainWindow):
         previous = self.highlights[index] if index is not None else None
         if previous and previous.locked:
             raise ValueError("Unlock this clip before changing it.")
-        role = previous.role if previous else "Highlight"
+        role = previous.role if previous else self.highlight_role.currentText()
         reserved = [clip for clip in self.clips if clip != previous and not clip.gap]
         gap = self.source_gap.value()
-        self.background("Selecting independent highlight picture…",
-                        lambda _: fingerprint_highlight(self.movie, self.analysis, start, end, cache=self.cache, role=role,
-                                                        reserved=reserved, min_gap=gap),
+        def recover(_):
+            try:
+                return fingerprint_highlight(self.movie, self.analysis, start, end, cache=self.cache,
+                                             role=role, reserved=reserved, min_gap=gap)
+            except ValueError:
+                return fingerprint_highlight(self.movie, self.analysis, start, end, cache=self.cache,
+                                             role=role, reserved=reserved, min_gap=gap, fallback=True)
+
+        self.background("Selecting independent highlight picture…", recover,
                         lambda clip: self.apply_highlight(index, clip))
 
     def apply_highlight(self, index, clip):
@@ -1585,7 +1598,9 @@ class Studio(QMainWindow):
             if edits:
                 if any(overlaps(clip, item) for item in edits):
                     raise ValueError("This highlight overlaps a timeline clip. Choose another range or delete the clip first.")
-                for slot in range(len(edits), -1, -1):
+                slots = {"Opening": (0,), "Ending": (len(edits),)}.get(
+                    clip.role, range(len(edits), -1, -1))
+                for slot in slots:
                     if slot and adjacent_conflict(edits[slot - 1], clip, self.movie.fps, self.source_gap.value()):
                         continue
                     if slot < len(edits) and adjacent_conflict(clip, edits[slot], self.movie.fps, self.source_gap.value()):

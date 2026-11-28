@@ -6,6 +6,7 @@ from fractions import Fraction
 from itertools import accumulate
 from pathlib import Path
 from math import ceil
+import re
 
 from .analysis import fingerprint_highlight
 from .model import adaptive_frames, adjacent_conflict, has_picture_gap, narration_frames as sample_frames, overlaps, validate
@@ -131,6 +132,11 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
     from .planning import tokens
 
     screened = {}
+    ambience = {
+        start for start, row in (observations or {}).items()
+        if re.search(r"\b(wind|rain|water|river|waves|storm|birds|fire|waterfall|forest)\b",
+                     f"{row.get('description', '')} {row.get('environment', [])}", re.I)
+    }
     visual_context = {
         start: tokens(" ".join([str(row.get("description", "")),
                                *(str(row.get(key, [])) for key in ("objects", "environment"))]))
@@ -188,6 +194,7 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
                "requested_seconds": seconds, "counts": counts}
         audit.append(row)
         attempts = []
+        fallback_rank = {}
         durations = (seconds,) if role != "Highlight" else tuple(dict.fromkeys((seconds, 12, 10, 15)))
         for duration in durations:
             length = round(duration * movie.fps)
@@ -204,17 +211,21 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
                     peaks = evidence.peaks[left:right]
                     passage_evidence[key] = (
                         (evidence.score(float(first + analysis.offset), float(last + analysis.offset)),
-                         sum(any(a < point < b for a, b in evidence.captions) for point in (first, last)))
+                         sum(any(a < point < b for a, b in evidence.captions) for point in (first, last)),
+                         any(a < last and first < b for a, b in evidence.captions))
                         if peaks and max(peaks) >= .003 else None)
                 sound_and_boundaries = passage_evidence[key]
                 if sound_and_boundaries is None:
                     counts["no_audible_waveform"] += 1
                     continue
-                sound, boundaries = sound_and_boundaries
+                sound, boundaries, speech_overlap = sound_and_boundaries
                 support = any(start <= a < end for a, _, _ in relevant)
                 score = (sound + .20 * by_start[start].score + float(support) - boundaries
                          - 2 * abs(start / analysis.frames - position) - .04 * abs(duration - seconds))
                 attempts.append((duration != seconds, -score, start, end))
+                # A visible environmental subject and audible waveform are useful
+                # leads. Neither a missing subtitle nor a waveform proves silence.
+                fallback_rank[start, end] = (duration != seconds, speech_overlap, start not in ambience)
         bins = ({}, {})
         for alternative, _, start, end in sorted(attempts):
             buckets = bins[alternative].setdefault(start // max(1, round(30 * movie.fps)), [])
@@ -224,24 +235,33 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
         diverse = [[bucket[i] for i in range(8) for bucket in group.values() if i < len(bucket)]
                    for group in bins]
         diverse = [*diverse[0][:72], *diverse[1][:24], *diverse[0][72:], *diverse[1][24:]]
-        rows.append((role, related, diverse, row))
+        probes = [(start, end, False) for start, end in diverse[:24]]
+        # Favor evidence of an ambient setting while keeping ranked passages from
+        # each temporal bin. The same soundtrack may succeed with a new chain.
+        options = sorted(diverse[:96], key=fallback_rank.__getitem__)
+        shorter = [pair for pair in options if fallback_rank[pair][0]]
+        if shorter:
+            options = list(dict.fromkeys((*options[:60], *shorter[:12], *options[60:])))
+        probes.extend((start, end, True) for start, end in options[:72])
+        rows.append((role, related, probes, row))
     best = {}
     tested = [set() for _ in rows]
     evaluated = [set() for _ in rows]
     roots = [{} for _ in rows]
+    fallback_groups = [set() for _ in rows]
     visits = 0
     passage_limit = 96
 
     def conflicting_audio(start, end, chosen):
         return any(start < c.end and c.start < end for c in chosen if c.movie_audio)
 
-    def propose(index, start, end, chosen):
+    def propose(index, start, end, fallback, chosen):
         role, related, _, row = rows[index]
         counts = row["counts"]
         if conflicting_audio(start, end, chosen):
             counts["reserved_audio"] += 1
             return None
-        key = start, end
+        key = start, end, fallback
         if key in roots[index]:
             cached = roots[index][key]
             if cached is not None and (chosen == marked or cached.picture and
@@ -254,20 +274,29 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
             row["search_budget_exhausted"] = True
             return None
         counts["passages_tried"] += 1
-        tested[index].add(key)
+        tested[index].add((start, end))
+        chain_report = {}
+        if fallback:
+            counts["fallback_passages_tried"] += 1
         try:
             group = fingerprint_highlight(movie, analysis, start, end, cache=cache, role=role,
                 reserved=(*chosen, *reserved), min_gap=min_gap, screened=screened,
                 rejected=counts, related=related, picture_index=picture_index,
-                observations=observations, evaluated=evaluated[index], visual_context=visual_context)
-        except ValueError:
+                observations=observations, evaluated=evaluated[index], visual_context=visual_context,
+                fallback=fallback, chain_report=chain_report)
+        except ValueError as error:
             counts["no_complete_picture_chain"] += 1
+            chain_report["failure"] = str(error)
             group = None
+        if fallback:
+            row.setdefault("fallback_trials", []).append({"audio_frames": [start, end], **chain_report})
         if group is not None and not joins(group):
             counts["bookend_join"] += 1
             group = None
         if group is not None:
             counts["valid_passages"] += 1
+            if fallback:
+                fallback_groups[index].add(group)
         if chosen == marked:
             roots[index][key] = group
         return group
@@ -276,8 +305,9 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
     progress("Screening original-audio passages for every requested section…")
     for index, (_, _, candidates, row) in enumerate(rows):
         row.update(search_budget=passage_limit, eligible_passages=len(candidates), search_budget_exhausted=False)
-        for start, end in candidates[:24]:
-            if propose(index, start, end, marked) is not None:
+        # Screen the top semantic choices, then give the graph an independent probe.
+        for start, end, fallback in candidates[:36]:
+            if propose(index, start, end, fallback, marked) is not None:
                 break
 
     def reserve(index, selected):
@@ -293,8 +323,8 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
             return False
         _, _, candidates, row = rows[index]
         chosen = [*marked, *selected.values()]
-        for start, end in candidates[:passage_limit]:
-            group = propose(index, start, end, chosen)
+        for start, end, fallback in candidates:
+            group = propose(index, start, end, fallback, chosen)
             if group is None:
                 continue
             if reserve(index + 1, {**selected, index: group}):
@@ -312,6 +342,11 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
         if index in best:
             group = best[index]
             row["selected_source_frames"] = [group.start, group.end]
+            row["fallback_selected"] = group in fallback_groups[index]
+        trials = row.get("fallback_trials", ())
+        if trials:
+            longest = max(trials, key=lambda trial: trial.get("longest_chain_frames", 0))
+            row["best_fallback_trial"] = longest
     marked = [*marked, *best.values()]
     for role, (count, found) in audio_structure(settings, marked).items():
         omissions.append(f"{role}: found {found} of {count} requested original-audio sections with valid picture; see audio allocation report.")

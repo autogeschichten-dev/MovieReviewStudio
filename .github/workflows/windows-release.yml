@@ -208,6 +208,8 @@ jobs:
             title="Movie Review Studio V3.4.4 — Original Audio Allocation and Recovery"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.5" ]]; then
             title="Movie Review Studio V3.4.5 — Evidence-Based Original Audio Allocation"
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.6" ]]; then
+            title="Movie Review Studio V3.4.6 — Original Audio Chain Recovery"
           fi
           gh release create "$RELEASE_TAG" "$ZIP_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \

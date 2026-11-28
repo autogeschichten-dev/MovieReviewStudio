@@ -177,3 +177,11 @@ New projects request a 10-second opening, three 12-second intermediate highlight
 Original-audio picture is reserved before unlocked narrated footage. The allocator screens each requested section independently, then searches for compatible reservations. It can use audible source passages without subtitles. Local faceless footage and cached observations of silent reactions can provide cutaways. Frontal faces with ambiguous speech or motion are screened out, and all picture still goes through strict source-separation validation.
 
 In the Export tab, **Open audio allocation report…** shows the search budget, unique candidates checked, rejection reasons and selected source intervals for each section. Filter counts include repeat evaluations. For a Merge & Synchronize recovery, the report also records the sections that fit and any synchronization failure. If no enabled section can be placed, the current edit stays open. Use the report to identify missing sections and choose a different source passage in **Manual highlights**.
+
+When a passage lacks a complete semantic picture chain, recovery can use a later
+source shot at its exact audio timestamp. Out-of-sync cutaways still require a
+usable local shot or a verified context link and are screened for speech risk.
+The report shows the longest attempted chain and the candidates and pairs that
+passed each check. In **Manual highlights**, choose Opening, Highlight, or
+Ending, set the source timestamp and duration, and click **Add** to recover a
+section. **Replace** retains the role of the selected section.

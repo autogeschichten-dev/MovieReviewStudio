@@ -13,17 +13,38 @@ import wave
 import cv2
 import numpy as np
 
-from movie_review_studio import adaptive, director, local_ai
+from movie_review_studio import adaptive, analysis as shot_analysis, director, local_ai
 from movie_review_studio.analysis import (
     Analysis, atomic_json, cutaway_without_visible_speaker, make_clip, observed_face, signature,
 )
-from movie_review_studio.media import ffmpeg, inspect
+from movie_review_studio.media import Media, ffmpeg, inspect
 from movie_review_studio.model import Clip
 from movie_review_studio.render import RATE
 from movie_review_studio.smart import AudioEvidence
 
 
 class SectionBudgetTests(TestCase):
+    def test_graph_reuses_later_synchronous_shot_without_assuming_unknown_face_is_silent(self):
+        fps = Fraction(24000, 1001)
+        movie = Media(Path("unused.mp4"), 128, 72, fps, 40, True, 0)
+        anchor, unknown, reaction, scenery = [
+            Clip(start, start + 96, 1, (), (), (), shot=start)
+            for start in (0, 96, 192, 576)
+        ]
+        analysis = Analysis(960, 0, [anchor, unknown, reaction, scenery])
+        report = {}
+        with patch.object(shot_analysis, "cutaway_without_visible_speaker",
+                          side_effect=lambda _, clip, __, **kwargs: (
+                              "faceless" if clip == scenery else "missing_face_evidence")):
+            with self.assertRaisesRegex(ValueError, "No suitable"):
+                shot_analysis.highlight_picture(movie, analysis, 0, 288, None, (), 5)
+            actual = shot_analysis.highlight_picture(
+                movie, analysis, 0, 288, None, (), 5, fallback=True, chain_report=report)
+        self.assertEqual(actual, (anchor, scenery, reaction))
+        self.assertEqual(report["fallback_result"], "complete")
+        self.assertEqual(report["achievable_seconds"], report["required_seconds"])
+        self.assertGreaterEqual(report["compatible_fragment_pairs"], 2)
+
     def test_later_slots_are_evaluated_when_earlier_slots_have_no_valid_picture(self):
         movie = SimpleNamespace(fps=Fraction(1), has_audio=True)
         candidates = [Clip(i, i + 4, 1, (), (), (), shot=i) for i in range(0, 4000, 20)]
@@ -111,7 +132,7 @@ class DirectorAudioSyncTests(TestCase):
                 5: "A woman silently watches.",
                 7: "A woman's face fills the frame.",
             }
-            visible = analysis.candidates[::2][:630] + analysis.candidates[1:22:2]
+            visible = analysis.candidates[::2] + analysis.candidates[1:205:2]
             for clip in visible:
                 text = descriptions.get(clip.shot % 11, "Colorful objects sit on a patterned surface.")
                 atomic_json(vision.observation_path(clip), {
@@ -141,7 +162,15 @@ class DirectorAudioSyncTests(TestCase):
                 next(b for b in dialog.findChildren(QPushButton) if b.text() == "Retry Planning Only").click()
                 return QDialog.DialogCode.Accepted
 
-            with patch.object(studio, "background", side_effect=inline), \
+            primary = shot_analysis.highlight_picture
+
+            def recover(*args, **kwargs):
+                if not kwargs.get("fallback"):
+                    raise ValueError("Fixture: high-confidence semantic picture unavailable")
+                return primary(*args, **kwargs)
+
+            with patch.object(shot_analysis, "highlight_picture", side_effect=recover), \
+                 patch.object(studio, "background", side_effect=inline), \
                  patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
                  patch.object(studio, "approve_audio_omissions", side_effect=lambda omissions: self.assertFalse(omissions) or True), \
                  patch.object(local_ai, "discover", return_value=("fixture", {model: digest})), \
@@ -163,7 +192,10 @@ class DirectorAudioSyncTests(TestCase):
                 for i, duration in enumerate((203.25, 202.5, 414.383)):
                     path = root / f"voice-{i}.wav"
                     # Reproduce a long recording with frequent verified pauses, away from file joins.
-                    pause_filter = "volume=enable='between(mod(t,3.42),1.0,1.65)':volume=0"
+                    pause = "between(mod(t,3.412),1.0,1.65)"
+                    if i == 2:
+                        pause += "*gt(t,3)"
+                    pause_filter = f"volume=enable='{pause}':volume=0"
                     ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d={duration}",
                            "-af", pause_filter, str(path))
                     parts.append(path)
@@ -179,8 +211,12 @@ class DirectorAudioSyncTests(TestCase):
                 allocation = json.loads(studio.audio_allocation_path().read_text(encoding="utf-8"))
                 self.assertEqual(allocation["candidate_count"], 1324)
                 self.assertEqual(allocation["dialogue_cues"], 0)
-                self.assertGreaterEqual(allocation["safe_narration_pauses"], 235)
-                self.assertEqual(allocation["cached_visual_observations"], len(visible))
+                self.assertEqual(allocation["safe_narration_pauses"], 242)
+                self.assertEqual(allocation["cached_visual_observations"], 764)
+                for section in allocation["sections"]:
+                    self.assertTrue(section["fallback_selected"])
+                    self.assertTrue(any(trial["fallback_result"] == "complete"
+                                        for trial in section["fallback_trials"]))
                 self.assertEqual(allocation["selected_section_count"], 5)
                 self.assertEqual(allocation["final_section_count"], 5)
                 out = root / "review.mp4"
