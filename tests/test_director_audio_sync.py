@@ -1,0 +1,216 @@
+"""AI Director → three-part Voice-over Manager → frame-exact FFmpeg export."""
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+import wave
+
+import cv2
+import numpy as np
+
+from movie_review_studio import adaptive, director, local_ai
+from movie_review_studio.analysis import (
+    Analysis, atomic_json, cutaway_without_visible_speaker, make_clip, observed_face, signature,
+)
+from movie_review_studio.media import ffmpeg, inspect
+from movie_review_studio.model import Clip
+from movie_review_studio.render import RATE
+from movie_review_studio.smart import AudioEvidence
+
+
+class SectionBudgetTests(TestCase):
+    def test_later_slots_are_evaluated_when_earlier_slots_have_no_valid_picture(self):
+        movie = SimpleNamespace(fps=Fraction(1), has_audio=True)
+        candidates = [Clip(i, i + 4, 1, (), (), (), shot=i) for i in range(0, 4000, 20)]
+        analysis = Analysis(4000, 0, candidates)
+        audio = AudioEvidence((.2,) * 80000, (.2,) * 80000)
+        audit = []
+
+        def select(_, __, start, end, **options):
+            if options["role"] != "Ending":
+                raise ValueError("Fixture: no valid chain")
+            return Clip(start, end, 1, (), (), (), highlight=True, role="Ending")
+
+        with patch.object(adaptive, "fingerprint_highlight", side_effect=select):
+            chosen = adaptive.cinema(movie, analysis, audio, None, lambda _: None,
+                {"opening": 10, "count": 3, "length": 12, "ending": 10}, audit=audit)
+        self.assertEqual([c.role for c in chosen], ["Ending"])
+        self.assertEqual(len(audit), 5)
+        for row in audit:
+            self.assertGreater(row["unique_passages_tried"], 0)
+            self.assertLessEqual(row["counts"]["passages_tried"], row["search_budget"])
+
+
+@skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+class DirectorAudioSyncTests(TestCase):
+    @staticmethod
+    def source(root):
+        """A cached study timeline with portrait, repeated angles and detail shots."""
+        fps = Fraction(24000, 1001)
+        face = cv2.imread(str(Path(__file__).with_name("fixtures") / "nasa-astronaut-face.jpg"))
+        face = cv2.resize(face, (64, 72))
+        rng = np.random.default_rng(928)
+        raw = root / "shots.bgr"
+        candidates = []
+        with raw.open("wb") as stream:
+            for shot in range(1324):
+                group = shot % 11
+                tiles = rng.integers(35, 220, (9, 16, 3), dtype=np.uint8)
+                frame = np.repeat(np.repeat(tiles, 8, axis=0), 8, axis=1)
+                if group in (1, 3, 5, 7):
+                    frame[:, 32:96] = face
+                if shot and shot % 29 == 0:
+                    frame = prior.copy()
+                stream.write(frame.tobytes())
+                prior = frame
+                fingerprint = signature(cv2.resize(frame, (320, 180)))
+                candidates.append(make_clip(96 * shot, [fingerprint] * 96, 1.0, shot))
+        source = root / "fractional-source.mp4"
+        seconds = float(Fraction(1324 * 96, 1) / fps)
+        ffmpeg("-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", "128x72",
+               "-framerate", "250/1001", "-i", str(raw),
+               "-f", "lavfi", "-i", f"sine=f=367:r={RATE}:d={seconds}",
+               "-vf", f"fps={fps}", "-c:v", "libx264", "-preset", "ultrafast",
+               "-threads", "2", "-g", "96", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
+        return source, Analysis(1324 * 96, 0, candidates, tuple(c.start for c in candidates))
+
+    def test_cached_director_then_voice_manager_and_decoded_export(self):
+        from PySide6.QtCore import QThreadPool
+        from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QPushButton
+        from movie_review_studio.app import Studio
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            source, analysis = self.source(root)
+            movie = inspect(source)
+            self.assertEqual(movie.fps, Fraction(24000, 1001))
+            studio = Studio(root)
+            self.addCleanup(studio.close)
+            def inline(_, work, apply, **kwargs):
+                apply(work(lambda _: None))
+
+            with patch.object(studio, "background", side_effect=inline), \
+                 patch("movie_review_studio.app.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+                studio.import_movie()
+            studio.analysis = analysis
+            studio.target.setValue(1050)
+            studio.voice_pause = 1500
+            studio.voice_trim = False
+            model, digest = local_ai.DEFAULT_MODEL, "fixture-digest"
+            vision = local_ai.VisionBatch(movie, analysis, root, model, digest)
+            descriptions = {
+                1: "A woman listens in a close-up with her mouth closed.",
+                3: "A woman is speaking in a close-up.",
+                5: "A woman silently watches.",
+                7: "A woman's face fills the frame.",
+            }
+            visible = analysis.candidates[::2][:630] + analysis.candidates[1:22:2]
+            for clip in visible:
+                text = descriptions.get(clip.shot % 11, "Colorful objects sit on a patterned surface.")
+                atomic_json(vision.observation_path(clip), {
+                    "source_in": float(clip.start / movie.fps), "source_out": float(clip.end / movie.fps),
+                    "timestamp": float((clip.start + 48) / movie.fps), "description": text,
+                })
+            portrait = analysis.candidates[1]
+            detector = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+            self.assertEqual(cutaway_without_visible_speaker(movie, portrait, detector, diagnose=True),
+                             "missing_face_evidence")
+            self.assertTrue(cutaway_without_visible_speaker(
+                movie, portrait, detector, face=observed_face({"description": descriptions[1]})))
+            self.assertFalse(cutaway_without_visible_speaker(
+                movie, portrait, detector, face=observed_face({"description": descriptions[3]})))
+
+            def complete(messages, *_):
+                schema = json.loads(messages[0]["text"].rsplit("Output schema: ", 1)[1])["properties"]
+                if "shots" in schema:
+                    return {"text": "A woman watches near the colorful objects.",
+                            "shots": schema["shots"]["items"]["enum"]}
+                return {next(iter(schema)): "The picture alternates between the woman and patterned objects."}
+
+            def accept_draft_dialog(dialog):
+                # Reproduce a pre-existing AI draft without allocated audio.
+                check = next(c for c in dialog.findChildren(QCheckBox) if "suggested original" in c.text())
+                check.setChecked(False)
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "Retry Planning Only").click()
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(studio, "background", side_effect=inline), \
+                 patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
+                 patch.object(studio, "approve_audio_omissions", side_effect=lambda omissions: self.assertFalse(omissions) or True), \
+                 patch.object(local_ai, "discover", return_value=("fixture", {model: digest})), \
+                 patch.object(local_ai, "release_model"), \
+                 patch.object(local_ai, "whisper_python", return_value=""), \
+                 patch.object(local_ai, "describe_image", side_effect=AssertionError("The cached workflow should not call vision inference")), \
+                 patch.object(director.VisionProvider, "from_environment",
+                              return_value=SimpleNamespace(url="", cloud=False, complete=complete)), \
+                 patch.object(QDialog, "exec", accept_draft_dialog), \
+                 patch("movie_review_studio.app.QMessageBox.information"):
+                studio.open_director()
+                application.processEvents()
+                self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+                application.processEvents()
+                self.assertTrue(studio.script)
+                self.assertFalse(any(clip.movie_audio for clip in studio.clips))
+                studio.cinema_settings["omit_auto_audio"] = False
+                parts = []
+                for i, duration in enumerate((203.25, 202.5, 414.383)):
+                    path = root / f"voice-{i}.wav"
+                    # Reproduce a long recording with frequent verified pauses, away from file joins.
+                    pause_filter = "volume=enable='between(mod(t,3.42),1.0,1.65)':volume=0"
+                    ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d={duration}",
+                           "-af", pause_filter, str(path))
+                    parts.append(path)
+                studio.load_voice_parts(0, parts)
+                studio.open_voice_manager()
+                next(b for b in studio.voice_manager.findChildren(QPushButton) if b.text() == "Merge & Synchronize").click()
+                self.assertTrue(studio.voice_sync_valid())
+                self.assertAlmostEqual(studio.voice_recording.duration, 823.133, places=3)
+                originals = [c for c in studio.clips if c.movie_audio]
+                self.assertEqual([c.role for c in originals], ["Opening", "Highlight", "Highlight", "Highlight", "Ending"])
+                self.assertEqual([c.frames for c in originals], [240, 288, 288, 288, 240])
+                self.assertEqual(studio.validation_report()["violations"], [])
+                allocation = json.loads(studio.audio_allocation_path().read_text(encoding="utf-8"))
+                self.assertEqual(allocation["candidate_count"], 1324)
+                self.assertEqual(allocation["dialogue_cues"], 0)
+                self.assertGreaterEqual(allocation["safe_narration_pauses"], 235)
+                self.assertEqual(allocation["cached_visual_observations"], len(visible))
+                self.assertEqual(allocation["selected_section_count"], 5)
+                self.assertEqual(allocation["final_section_count"], 5)
+                out = root / "review.mp4"
+                with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
+                    studio.export()
+            exported = inspect(out)
+            self.assertAlmostEqual(exported.duration, 879.133, delta=2 / movie.fps)
+            ffmpeg("-i", str(out), "-an", "-f", "null", "-")
+            raw = ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1", binary=True)
+            signal = np.frombuffer(raw, dtype="<i2")
+            with wave.open(str(studio.voice_recording.path), "rb") as dry, wave.open(str(studio.voice), "rb") as bed:
+                while block := dry.readframes(RATE * 4):
+                    self.assertEqual(bed.readframes(len(block) // 4), block)
+                padding = bed.readframes(RATE)
+                self.assertLessEqual(len(padding), round(RATE * 4 / movie.fps))
+                self.assertFalse(any(padding))
+            cursor = voiced_checks = 0
+            fft_window = np.hanning(4000)
+            for clip in studio.clips:
+                seconds = float(cursor / movie.fps)
+                if clip.movie_audio or clip.frames > movie.fps:
+                    first = round((seconds + .25) * 8000)
+                    spectrum = np.abs(np.fft.rfft(signal[first:first + 4000] * fft_window))
+                    if clip.movie_audio:
+                        self.assertLessEqual(abs(np.argmax(spectrum) * 2 - 367), 2)
+                        self.assertLess(spectrum[550], spectrum.max() * .03)
+                    elif spectrum[550] > 10000:
+                        voiced_checks += 1
+                        self.assertLess(max(spectrum[182:186]), max(spectrum[550] * .03, 2500))
+                cursor += clip.frames
+            self.assertGreater(voiced_checks, 100)
+            studio.close()
+        application.processEvents()

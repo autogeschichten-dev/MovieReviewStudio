@@ -1,8 +1,9 @@
 """Decode the entire source and index shot-contained edit candidates."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -184,26 +185,58 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
     return Analysis(count, offset, candidates, tuple(shot_starts))
 
 
-def cutaway_without_visible_speaker(media, clip, detector):
-    """Admit quiet-looking local scenery conservatively; never choose talking-head coverage."""
+def observed_face(observation):
+    """Classify explicit observations, leaving ambiguous faces and missing evidence unknown."""
+    facts = [observation.get("description")]
+    for field in ("actions", "visible_facts", "expressions"):
+        values = observation.get(field)
+        if isinstance(values, list):
+            facts.extend(values)
+    text = " ".join(value.lower() for value in facts if isinstance(value, str))
+    text = re.sub(r"\b(?:not|without) (?:speaking|talking)\b", "", text)
+    if re.search(r"\b(speak(?:s|ing)?|talk(?:s|ing)?|shout(?:s|ing)?)\b", text):
+        return "speaking_face"
+    if re.search(r"\b(listen(?:s|ing)?|mouth closed|closed mouth|silent reaction|silently watches)\b", text):
+        return "silent_face"
+    return "unknown"
+
+
+def cutaway_without_visible_speaker(media, clip, detector, *, face="unknown", diagnose=False):
+    """Screen sampled picture for usable scenery or an explicitly observed silent reaction."""
+    def result(status):
+        return status if diagnose else status in {"faceless", "silent_face"}
+
+    if face == "speaking_face":
+        return result(face)
     if detector.empty():
-        return False
-    indices = sorted({0, clip.frames // 2, clip.frames - 1})
+        return result("missing_face_evidence")
+    samples = 7 if face == "silent_face" else 3
+    indices = sorted(set(np.linspace(0, clip.frames - 1, min(samples, clip.frames), dtype=int)))
     select = "+".join(f"eq(n\\,{index})" for index in indices)
     data = ffmpeg(*video_seek(media, clip.start), "-map", "0:v:0", "-an",
                   "-vf", f"select={select},scale={WIDTH}:{HEIGHT}",
                   "-frames:v", str(len(indices)), "-fps_mode", "passthrough", "-pix_fmt", "bgr24",
                   "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
     if len(data) != FRAME_BYTES * len(indices):
-        return False
+        return result("unusable_cutaway")
+    visible = False
+    prior_mouth = None
     for frame in np.frombuffer(data, dtype=np.uint8).reshape((-1, HEIGHT, WIDTH, 3)):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if len(detector.detectMultiScale(gray, 1.1, 4, minSize=(18, 18))):
-            return False
+        faces = detector.detectMultiScale(gray, 1.1, 4, minSize=(18, 18))
+        visible |= bool(len(faces))
         _, _, black, unusable, text = measure(frame, None)
         if black or unusable or text > .55:
-            return False
-    return True
+            return result("unusable_cutaway")
+        if face == "silent_face" and len(faces):
+            if len(faces) != 1:
+                return result("ambiguous_face_motion")
+            x, y, w, h = faces[0]
+            mouth = cv2.resize(gray[y + h * 2 // 3:y + h, x + w // 5:x + w * 4 // 5], (24, 12))
+            if prior_mouth is not None and float(cv2.absdiff(mouth, prior_mouth).mean()) > 26:
+                return result("ambiguous_face_motion")
+            prior_mouth = mouth
+    return result(face if face == "silent_face" else "missing_face_evidence" if visible else "faceless")
 
 
 def source_fragment(media, analysis, start, end, cache):
@@ -215,7 +248,8 @@ def source_fragment(media, analysis, start, end, cache):
 
 
 def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, screened=None, *,
-                      rejected=None, related=()):
+                      rejected=None, related=(), picture_index=None, observations=None, evaluated=None,
+                      visual_context=None):
     from collections import Counter
     from .model import cut_issue
     if rejected is None:
@@ -227,9 +261,38 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
     media = replace(media, offset=analysis.offset)
     anchor = None
     nearby = []
-    for candidate in analysis.candidates:
+    observations = observations or {}
+    if picture_index is None:
+        ordered = sorted(analysis.candidates, key=lambda clip: clip.start)
+        picture_index = (tuple(c.start for c in ordered), ordered)
+    starts, ordered = picture_index
+    local_radius = 180 * fps
+
+    def fragment(candidate, first, last):
+        if first == candidate.start and last == candidate.end:
+            return candidate
+        return fingerprint_highlight(media, analysis, first, last, cache=cache, candidate=candidate)
+
+    def nearby_indices(first, last):
+        # Include candidates beginning up to one fragment before the query interval.
+        return range(bisect_left(starts, first - 5 * fps), bisect_right(starts, last))
+
+    indices = set(nearby_indices(start - local_radius, end + local_radius))
+    for first, last in related:
+        indices.update(nearby_indices(first, last))
+    contextual = set()
+    if visual_context:
+        topics = set().union(*(visual_context.get(starts[i], set())
+                               for i in nearby_indices(start - 12 * fps, end + 12 * fps)))
+        if len(topics) >= 2:
+            contextual = {i for i in nearby_indices(start - 300 * fps, end + 300 * fps)
+                          if len(topics.intersection(visual_context.get(starts[i], ()))) >= 2}
+            indices.update(contextual)
+    rejected["outside_indexed_context"] += len(ordered) - len(indices)
+    for index in sorted(indices):
+        candidate = ordered[index]
         distance = max(0, start - candidate.end, candidate.start - end)
-        grounded = any(a < candidate.end and candidate.start < b for a, b in related)
+        grounded = index in contextual or any(a < candidate.end and candidate.start < b for a, b in related)
         if candidate.production_card:
             rejected["production_card"] += 1
         elif candidate.shot is None:
@@ -237,17 +300,18 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
         elif any(overlaps(candidate, clip) for clip in reserved):
             rejected["reserved_picture"] += 1
         elif candidate.start <= start < candidate.end:
-            anchor = source_fragment(media, analysis, start, min(end, candidate.end), cache)
+            anchor = fragment(candidate, start, min(end, candidate.end))
         elif candidate.start < end and candidate.end > start:
             rejected["out_of_sync_passage_picture"] += 1
-        elif distance > 180 * fps and not grounded:
-            rejected["outside_context_without_grounding"] += 1
+        elif distance > local_radius and not grounded:
+            rejected["outside_local_context_without_link"] += 1
         else:
             nearby.append((distance, grounded, candidate))
     nearby.sort(key=lambda row: (row[0], not row[1], -row[2].frames, -row[2].score, row[2].start))
     detector = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
     for seconds in (45, 90, 180):
-        pool = [c for distance, grounded, c in nearby if distance <= seconds * fps or grounded][:96]
+        pool = [c for distance, grounded, c in nearby
+                if distance <= seconds * fps or grounded and seconds == 180][:96]
         budget = 320
 
         def chain(picture, remaining):
@@ -267,13 +331,22 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
                     rejected[reason] += 1
                     continue
                 key = candidate.start, candidate.end
-                if key not in screened:
-                    screened[key] = cutaway_without_visible_speaker(media, candidate, detector)
-                if not screened[key]:
-                    rejected["visible_face_or_unusable_cutaway"] += 1
-                    continue
                 budget -= 1
-                piece = source_fragment(media, analysis, candidate.start, piece_end, cache)
+                if evaluated is not None:
+                    evaluated.add(key)
+                if key not in screened:
+                    screened[key] = cutaway_without_visible_speaker(
+                        media, candidate, detector, face=observed_face(observations.get(candidate.start, {})),
+                        diagnose=True)
+                status = screened[key]
+                if status not in (True, "faceless", "silent_face"):
+                    rejected[status if isinstance(status, str) else "unusable_cutaway"] += 1
+                    continue
+                if status == "silent_face":
+                    rejected["silent_face_eligible"] += 1
+                elif candidate.start not in observations:
+                    rejected["cutaway_without_cached_description"] += 1
+                piece = fragment(candidate, candidate.start, piece_end)
                 if picture and (reason := cut_issue(picture[-1], piece, fps, min_gap)):
                     rejected[reason] += 1
                     continue
@@ -292,7 +365,8 @@ def highlight_picture(media, analysis, start, end, cache, reserved, min_gap, scr
 def fingerprint_highlight(media: Media, analysis: Analysis, start: int, end: int, *,
                           cache: Path | None = None, cuts: tuple[int, ...] | None = None,
                           role: str = "", candidate: Clip | None = None, picture=None,
-                          reserved=(), min_gap=5, screened=None, rejected=None, related=()) -> Clip:
+                          reserved=(), min_gap=5, screened=None, rejected=None, related=(),
+                          picture_index=None, observations=None, evaluated=None, visual_context=None) -> Clip:
     if candidate:
         if not candidate.start <= start < end <= candidate.end:
             raise ValueError("A fragment must stay inside its analyzed source shot.")
@@ -307,7 +381,8 @@ def fingerprint_highlight(media: Media, analysis: Analysis, start: int, end: int
             return replace(clip, cuts=legacy_cuts, legacy_shots=tuple(
                 bisect_right(analysis.shot_starts, point) for point in (start, *legacy_cuts)))
         fragments = (highlight_picture(media, analysis, start, end, cache, reserved, min_gap, screened,
-                                       rejected=rejected, related=related) if picture is None
+                                       rejected=rejected, related=related, picture_index=picture_index,
+                                       observations=observations, evaluated=evaluated, visual_context=visual_context) if picture is None
                      else tuple(Clip(row[0], row[1], 0, (), (), (), gap=True) if len(row) > 2 and row[2]
                                 else source_fragment(media, analysis, row[0], row[1], cache) for row in picture))
         clip = replace(clip, picture=fragments)

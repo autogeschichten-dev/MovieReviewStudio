@@ -80,7 +80,7 @@ class StrictFragmentTests(TestCase):
         analysis = SimpleNamespace(offset=0, candidates=[anchor, same_shot, person, scenery])
         # Only the scenic shot is confirmed safe by the image screening fixture.
         with patch("movie_review_studio.analysis.cutaway_without_visible_speaker",
-                   side_effect=lambda _, clip, __: clip == scenery):
+                   side_effect=lambda _, clip, __, **kwargs: clip == scenery):
             self.assertEqual(highlight_picture(movie, analysis, 20, 30, None, (), 5), (anchor, scenery))
             with self.assertRaisesRegex(ValueError, "No suitable"):
                 highlight_picture(movie, SimpleNamespace(offset=0, candidates=[anchor, same_shot, person]), 20, 30, None, (), 5)

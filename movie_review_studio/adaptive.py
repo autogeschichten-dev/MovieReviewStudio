@@ -116,7 +116,7 @@ def audio_structure(settings, clips):
 
 
 def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), script=(), min_gap=5, *,
-           reserved=(), omissions=None, bookend_neighbors=(), audit=None, pause_fractions=()):
+           reserved=(), omissions=None, bookend_neighbors=(), audit=None, pause_fractions=(), observations=None):
     if omissions is None:
         omissions = []
     if audit is None:
@@ -128,7 +128,17 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
         if expected:
             omissions.append("The movie has no original audio stream.")
         return []
+    from .planning import tokens
+
     screened = {}
+    visual_context = {
+        start: tokens(" ".join([str(row.get("description", "")),
+                               *(str(row.get(key, [])) for key in ("objects", "environment"))]))
+        for start, row in (observations or {}).items()
+    }
+    ordered = sorted(analysis.candidates, key=lambda c: c.start)
+    picture_index = (tuple(c.start for c in ordered), ordered)
+
     def joins(group):
         if not bookend_neighbors:
             return True
@@ -150,7 +160,8 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
                 raise ValueError("Unlock the legacy original-audio group before rebuilding its picture.")
             try:
                 repaired = fingerprint_highlight(movie, analysis, clip.start, clip.end, cache=cache, role=clip.role,
-                                                 reserved=(*marked, *reserved), min_gap=min_gap, screened=screened)
+                                                 reserved=(*marked, *reserved), min_gap=min_gap, screened=screened,
+                                                 picture_index=picture_index, observations=observations, visual_context=visual_context)
             except ValueError:
                 progress("Skipped legacy audio group: no suitable non-adjacent picture.")
             else:
@@ -162,6 +173,7 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
                   for i in range(settings["count"])],
                 ("Ending", settings["ending"], 0.82, script[-1].evidence if script else ())]
     rows = []
+    passage_evidence = {}
     seen = Counter()
     missing = {role: wanted - found for role, (wanted, found) in audio_structure(settings, marked).items()}
     for role, seconds, position, relevant in sections:
@@ -184,69 +196,123 @@ def cinema(movie, analysis, evidence, cache, progress, settings, existing=(), sc
                 if end > analysis.frames:
                     counts["passage_outside_movie"] += 1
                     continue
-                first, last = start / movie.fps, end / movie.fps
-                boundaries = sum(any(a < point < b for a, b in evidence.captions) for point in (first, last))
-                left = max(0, int((first + analysis.offset) * 20))
-                right = min(len(evidence.peaks), int((last + analysis.offset) * 20))
-                peaks = evidence.peaks[left:right]
-                if not peaks or max(peaks) < .003:
+                key = start, end
+                if key not in passage_evidence:
+                    first, last = start / movie.fps, end / movie.fps
+                    left = max(0, int((first + analysis.offset) * 20))
+                    right = min(len(evidence.peaks), int((last + analysis.offset) * 20))
+                    peaks = evidence.peaks[left:right]
+                    passage_evidence[key] = (
+                        (evidence.score(float(first + analysis.offset), float(last + analysis.offset)),
+                         sum(any(a < point < b for a, b in evidence.captions) for point in (first, last)))
+                        if peaks and max(peaks) >= .003 else None)
+                sound_and_boundaries = passage_evidence[key]
+                if sound_and_boundaries is None:
                     counts["no_audible_waveform"] += 1
                     continue
-                sound = evidence.score(float(first + analysis.offset), float(last + analysis.offset))
+                sound, boundaries = sound_and_boundaries
                 support = any(start <= a < end for a, _, _ in relevant)
                 score = (sound + .20 * by_start[start].score + float(support) - boundaries
                          - 2 * abs(start / analysis.frames - position) - .04 * abs(duration - seconds))
-                attempts.append((score, start, end))
-        bins = {}
-        for _, start, end in sorted(attempts, reverse=True):
-            buckets = bins.setdefault(start // max(1, round(30 * movie.fps)), [])
+                attempts.append((duration != seconds, -score, start, end))
+        bins = ({}, {})
+        for alternative, _, start, end in sorted(attempts):
+            buckets = bins[alternative].setdefault(start // max(1, round(30 * movie.fps)), [])
             if len(buckets) < 8:
                 buckets.append((start, end))
-        diverse = [(start, end) for i in range(8) for bucket in bins.values() if i < len(bucket)
-                   for start, end in [bucket[i]]]
+        # Try most slots at their requested length, with room for shorter recovery passages.
+        diverse = [[bucket[i] for i in range(8) for bucket in group.values() if i < len(bucket)]
+                   for group in bins]
+        diverse = [*diverse[0][:72], *diverse[1][:24], *diverse[0][72:], *diverse[1][24:]]
         rows.append((role, related, diverse, row))
-    best = list(marked)
-    branches = 0
+    best = {}
+    tested = [set() for _ in rows]
+    evaluated = [set() for _ in rows]
+    roots = [{} for _ in rows]
+    visits = 0
+    passage_limit = 96
 
-    def reserve(index, chosen):
-        nonlocal best, branches
-        if len(chosen) > len(best):
-            best = list(chosen)
-        if index == len(rows):
-            return len(chosen) == len(marked) + len(rows)
-        role, related, candidates, row = rows[index]
+    def conflicting_audio(start, end, chosen):
+        return any(start < c.end and c.start < end for c in chosen if c.movie_audio)
+
+    def propose(index, start, end, chosen):
+        role, related, _, row = rows[index]
         counts = row["counts"]
-        for start, end in candidates[:96]:
-            if branches >= 256:
-                counts["allocation_search_budget"] += 1
-                break
-            if any(start < c.end and c.start < end for c in chosen if c.movie_audio):
-                counts["reserved_audio"] += 1
-                continue
-            branches += 1
-            counts["passages_tried"] += 1
-            try:
-                group = fingerprint_highlight(movie, analysis, start, end, cache=cache, role=role,
-                    reserved=(*chosen, *reserved), min_gap=min_gap, screened=screened,
-                    rejected=counts, related=related)
-            except ValueError:
-                counts["no_complete_picture_chain"] += 1
-                continue
-            if not joins(group):
-                counts["bookend_join"] += 1
-                continue
+        if conflicting_audio(start, end, chosen):
+            counts["reserved_audio"] += 1
+            return None
+        key = start, end
+        if key in roots[index]:
+            cached = roots[index][key]
+            if cached is not None and (chosen == marked or cached.picture and
+                                       not any(overlaps(cached, c) for c in chosen)):
+                counts["cached_compatible_picture"] += 1
+                return cached
+            if cached is None and chosen == marked:
+                return None
+        if counts["passages_tried"] >= passage_limit:
+            row["search_budget_exhausted"] = True
+            return None
+        counts["passages_tried"] += 1
+        tested[index].add(key)
+        try:
+            group = fingerprint_highlight(movie, analysis, start, end, cache=cache, role=role,
+                reserved=(*chosen, *reserved), min_gap=min_gap, screened=screened,
+                rejected=counts, related=related, picture_index=picture_index,
+                observations=observations, evaluated=evaluated[index], visual_context=visual_context)
+        except ValueError:
+            counts["no_complete_picture_chain"] += 1
+            group = None
+        if group is not None and not joins(group):
+            counts["bookend_join"] += 1
+            group = None
+        if group is not None:
             counts["valid_passages"] += 1
-            if reserve(index + 1, [*chosen, group]):
-                row["selected_source_frames"] = [start, end]
+        if chosen == marked:
+            roots[index][key] = group
+        return group
+
+    # Give each section independent candidates before trying combinations of reservations.
+    progress("Screening original-audio passages for every requested section…")
+    for index, (_, _, candidates, row) in enumerate(rows):
+        row.update(search_budget=passage_limit, eligible_passages=len(candidates), search_budget_exhausted=False)
+        for start, end in candidates[:24]:
+            if propose(index, start, end, marked) is not None:
+                break
+
+    def reserve(index, selected):
+        nonlocal best, visits
+        if len(selected) > len(best):
+            best = dict(selected)
+        if index == len(rows):
+            return len(best) == len(rows)
+        if len(selected) + len(rows) - index <= len(best):
+            return False
+        visits += 1
+        if visits > 1024:
+            return False
+        _, _, candidates, row = rows[index]
+        chosen = [*marked, *selected.values()]
+        for start, end in candidates[:passage_limit]:
+            group = propose(index, start, end, chosen)
+            if group is None:
+                continue
+            if reserve(index + 1, {**selected, index: group}):
                 return True
-            counts["backtracked"] += 1
-        if len(chosen) + len(rows) - index - 1 > len(best):
-            reserve(index + 1, chosen)
-        return False
+            row["counts"]["backtracked"] += 1
+        return reserve(index + 1, selected)
 
     progress("Reserving original-audio picture before narrated footage…")
-    reserve(0, marked)
-    marked = best
+    reserve(0, {})
+    for index, (_, _, _, row) in enumerate(rows):
+        row["search_budget_exhausted"] = row["counts"]["passages_tried"] >= passage_limit
+        row["unique_passages_tried"] = len(tested[index])
+        row["unique_picture_candidates_checked"] = len(evaluated[index])
+        row["combination_budget_exhausted"] = visits > 1024
+        if index in best:
+            group = best[index]
+            row["selected_source_frames"] = [group.start, group.end]
+    marked = [*marked, *best.values()]
     for role, (count, found) in audio_structure(settings, marked).items():
         omissions.append(f"{role}: found {found} of {count} requested original-audio sections with valid picture; see audio allocation report.")
     return marked

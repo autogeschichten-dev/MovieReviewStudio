@@ -175,6 +175,23 @@ class VisionBatch:
         self.source_key = identity(movie.path)
         self.loaded = False
 
+    def observation_path(self, clip):
+        stamp = f"{self.source_key}:{self.model}:{self.digest}:{clip.start}:{clip.end}:v1"
+        return self.cache / f"ollama-{sha256(stamp.encode()).hexdigest()}.json"
+
+    def cached_observations(self):
+        result = {}
+        for clip in self.analysis.candidates:
+            try:
+                item = json.loads(self.observation_path(clip).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            start, end = float(clip.start / self.movie.fps), float(clip.end / self.movie.fps)
+            if (isinstance(item, dict) and item.get("source_in") == start and item.get("source_out") == end
+                    and isinstance(item.get("timestamp"), (int, float)) and start <= item["timestamp"] < end):
+                result[clip.start] = item
+        return result
+
     def describe(self, clips, progress, observe=None, *, cache_only=False, allow_empty=False):
         result = {}
         failure = ""
@@ -186,8 +203,7 @@ class VisionBatch:
             if clip.production_card:
                 self.failed += 1
                 continue
-            stamp = f"{self.source_key}:{self.model}:{self.digest}:{clip.start}:{clip.end}:v1"
-            saved = self.cache / f"ollama-{sha256(stamp.encode()).hexdigest()}.json"
+            saved = self.observation_path(clip)
             preview = saved.with_suffix(".jpg")
             source_time = float((clip.start + clip.frames // 2) / self.movie.fps)
             progress(f"Visual AI analysis · {index}/{self.total} · source {source_time:.2f}s")

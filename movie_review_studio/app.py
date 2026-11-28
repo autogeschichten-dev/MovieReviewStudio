@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from .analysis import analyze, atomic_json, fingerprint_highlight
 from .media import Cancelled, cancellation, identity, inspect, invoke
 from . import adaptive, director, local_ai, narration
-from .ai_settings import AISettingsDialog, model_choices, settings
+from .ai_settings import AISettingsDialog, model_choices, settings as ai_settings
 from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
                     timeline_entries, timeline_validation_report, validate)
@@ -509,7 +509,7 @@ class Studio(QMainWindow):
         connection = QLabel("Checking Ollama at 127.0.0.1:11434…")
         form.addRow("Ollama", connection)
         visual = QComboBox()
-        stored = settings()
+        stored = ai_settings()
         visual.addItem(stored.value("vision", local_ai.DEFAULT_MODEL, str))
         form.addRow("Visual model", visual)
         reasoning = QComboBox()
@@ -639,9 +639,12 @@ class Studio(QMainWindow):
             cues = transcript["segments"]
             if cues:
                 audio = replace(audio, captions=tuple((float(c["start"]), float(c["end"])) for c in cues))
+            vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
+            atomic_json(self.cache / f"vision-provider-{source_key}.json",
+                        {"model": visual_model, "digest": models[visual_model]})
             omissions = []
             highlights = self.allocate_original_audio(analysis, audio, progress, omissions, existing=self.highlights,
-                              script=self.script, recording=self.voice_recording,
+                              script=self.script, recording=self.voice_recording, vision=vision,
                               settings=dict(self.cinema_settings, omit_auto_audio=False)
                               ) if include_highlights and action != "analyze" else []
             self.require_original_proposal(highlights, omissions)
@@ -649,7 +652,6 @@ class Studio(QMainWindow):
             local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
             if local_planner:
                 local_ai.release_model(provider.model)
-            vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
             failed_observations = 0
 
             def observations(clips, report, *, cache_only=None):
@@ -1291,7 +1293,7 @@ class Studio(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def allocate_original_audio(self, analysis, audio, progress, omissions, *, existing=(), script=(),
-                                reserved=(), recording=None, settings=None):
+                                reserved=(), recording=None, settings=None, vision=None):
         settings = self.cinema_settings if settings is None else settings
         audit = []
         pauses = []
@@ -1299,17 +1301,56 @@ class Studio(QMainWindow):
             pauses = [(a + b) / (2 * recording.frames) for a, b in narration.quiet_ranges(recording)
                       if 0 < a < b < recording.frames]
         chosen = []
+        observations = {}
         try:
+            if vision is None and script:
+                profile = self.cache / f"vision-provider-{self.source_key}.json"
+                try:
+                    entry = json.loads(profile.read_text(encoding="utf-8"))
+                    model, digest = entry["model"], entry["digest"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    model = ai_settings().value("vision", local_ai.DEFAULT_MODEL, str)
+                    try:
+                        _, installed = local_ai.discover()
+                    except (OSError, RuntimeError, ValueError):
+                        installed = {}
+                    digest = installed.get(model) or installed.get(f"{model}:latest")
+                    if model not in installed and digest:
+                        model = f"{model}:latest"
+                if digest:
+                    vision = local_ai.VisionBatch(self.movie, analysis, self.cache, model, digest)
+            if vision is not None:
+                observations = vision.cached_observations()
             chosen = adaptive.cinema(self.movie, analysis, audio, self.cache, progress, settings,
                                      existing, script, self.source_gap.value(), reserved=reserved,
-                                     omissions=omissions, audit=audit, pause_fractions=pauses)
+                                     omissions=omissions, audit=audit, pause_fractions=pauses, observations=observations)
             return chosen
         finally:
             atomic_json(self.audio_allocation_path(), {"source": str(self.movie.path),
                 "candidate_count": len(analysis.candidates), "dialogue_cues": len(audio.captions),
                 "safe_narration_pauses": len(pauses), "sections": audit, "omissions": omissions,
-                "selected": [{"role": c.role, "source_frames": [c.start, c.end],
-                              "picture_frames": [[part.start, part.end] for part in c.picture]} for c in chosen]})
+                "cached_visual_observations": len(observations), "selected_section_count": len(chosen),
+                "source_fps": str(self.movie.fps),
+                "dialogue_status": "timestamped_cues" if audio.captions else "no_timestamped_cues",
+                "selected": self.allocation_intervals(chosen)})
+
+    def allocation_intervals(self, groups):
+        fps = self.movie.fps
+        return [{"role": c.role, "source_frames": [c.start, c.end],
+                 "source_seconds": [float(c.start / fps), float(c.end / fps)],
+                 "picture_frames": [[part.start, part.end] for part in c.picture],
+                 "picture_shot_ids": [part.shot for part in c.picture]} for c in groups if c.movie_audio]
+
+    def complete_audio_allocation_report(self, omissions, *, picture=(), failure=""):
+        path = self.audio_allocation_path()
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            final = self.allocation_intervals(picture)
+            report.update(synchronization_failure=failure, final_sections=final,
+                          final_section_count=len(final), omissions=omissions)
+            atomic_json(path, report)
+        except (OSError, ValueError):
+            logging.warning("Could not annotate the audio allocation report.", exc_info=True)
 
     def require_original_proposal(self, clips, omissions):
         if omissions and not any(clip.movie_audio for clip in clips):
@@ -1354,6 +1395,7 @@ class Studio(QMainWindow):
                     output.replace(destination)
                 return recording, destination
             omissions = []
+            allocating = False
             try:
                 notices = []
                 restored = []
@@ -1369,6 +1411,7 @@ class Studio(QMainWindow):
                         audio = self.waves["original"]
                         if not audio.peaks:
                             audio = self.read_movie_evidence(progress)
+                        allocating = True
                         proposed = self.allocate_original_audio(analysis, audio, progress, omissions,
                             existing=active, script=script, recording=recording,
                             reserved=[c for c in clips if not c.movie_audio and c.locked])
@@ -1396,7 +1439,11 @@ class Studio(QMainWindow):
                 bed = narration.materialize(recording, schedule, length, self.cache)
                 evidence = audio_evidence(bed, self.cache, progress)
             except (OSError, RuntimeError, ValueError) as error:
+                if allocating:
+                    self.complete_audio_allocation_report(omissions, failure=str(error))
                 return recording, str(error)
+            if allocating:
+                self.complete_audio_allocation_report(omissions, picture=picture)
             return recording, (picture, sections, bed, evidence, {
                 "stamp": self.voice_edit_stamp(picture, sections), "schedule": schedule,
                 "length": length, "aligned": aligned, "fit": fit or adapt, "adaptive": adapt, "notices": notices,
