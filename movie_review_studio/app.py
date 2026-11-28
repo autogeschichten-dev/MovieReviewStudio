@@ -322,7 +322,7 @@ class Studio(QMainWindow):
         highlights.addWidget(self.start_time, 1, 1, 1, 2)
         highlights.addWidget(self.length, 1, 3)
         for column, (title, action) in enumerate((
-            ("Add", self.add_highlight), ("Preview", self.preview_highlight),
+            ("Toggle selected clip", self.toggle_clip_audio), ("Preview", self.preview_highlight),
             ("Replace", self.replace_highlight), ("Remove", self.remove_highlight),
         )):
             highlights.addWidget(self.button(title, action), 2, column)
@@ -404,14 +404,14 @@ class Studio(QMainWindow):
         layout = QFormLayout(dialog)
         fields = {}
         for key, title, low, high in (
-            ("opening", "Opening seconds (0 turns off)", 0, 30),
-            ("count", "Intermediate highlights", 0, 3),
-            ("length", "Highlight seconds", 10, 15),
-            ("ending", "Ending seconds (0 turns off)", 0, 30),
+            ("opening", "Opening clip audio (0 turns off)", 0, 1),
+            ("count", "Internal clips with native audio", 0, 3),
+            ("ending", "Ending clip audio (0 turns off)", 0, 1),
         ):
             field = QSpinBox()
             field.setRange(low, high)
-            field.setValue(self.cinema_settings[key])
+            disabled = key in {"opening", "ending"} and self.cinema_settings.get(f"disable_{key.title()}")
+            field.setValue(0 if disabled else self.cinema_settings[key])
             fields[key] = field
             layout.addRow(title, field)
         fade = QCheckBox("Fade ending to black")
@@ -423,11 +423,10 @@ class Studio(QMainWindow):
         layout.addRow(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.record_edit()
-            self.cinema_settings = {key: item.value() for key, item in fields.items()}
+            self.cinema_settings.update({key: item.value() for key, item in fields.items()})
             self.cinema_settings["fade"] = fade.isChecked()
             for role in ("Opening", "Ending"):
-                if not self.cinema_settings[role.lower()]:
-                    self.cinema_settings[f"disable_{role}"] = True
+                self.cinema_settings[f"disable_{role}"] = not self.cinema_settings[role.lower()]
             self.refresh()
 
     def show_script_panel(self, visible):
@@ -507,7 +506,7 @@ class Studio(QMainWindow):
         language.addItems(list(director.LANGUAGES))
         language.setCurrentText(self.director_language)
         form.addRow("Narration language", language)
-        highlights_enabled = QCheckBox("Include suggested original-audio highlights")
+        highlights_enabled = QCheckBox("Enable native movie audio on selected clips")
         highlights_enabled.setChecked(True)
         form.addRow(highlights_enabled)
         connection = QLabel("Checking Ollama at 127.0.0.1:11434…")
@@ -644,15 +643,7 @@ class Studio(QMainWindow):
             if cues:
                 audio = replace(audio, captions=tuple((float(c["start"]), float(c["end"])) for c in cues))
             vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
-            atomic_json(self.cache / f"vision-provider-{source_key}.json",
-                        {"model": visual_model, "digest": models[visual_model]})
-            omissions = []
-            highlights = self.allocate_original_audio(analysis, audio, progress, omissions, existing=self.highlights,
-                              script=self.script, recording=self.voice_recording, vision=vision,
-                              settings=dict(self.cinema_settings, omit_auto_audio=False)
-                              ) if include_highlights and action != "analyze" else []
-            self.require_original_proposal(highlights, omissions)
-            goal = (adaptive.narration_frames(self.voice_recording, self.movie.fps) + sum(c.frames for c in highlights)) / self.movie.fps if adapt else target
+            goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
             local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
             if local_planner:
                 local_ai.release_model(provider.model)
@@ -683,7 +674,7 @@ class Studio(QMainWindow):
                 count = len(observations(selected, progress))
                 return analysis, audio, count, dialogue_status, vision.failed
             try:
-                clips, script = director.plan(self.movie, analysis, highlights, provider, content_mode, lang,
+                clips, script = director.plan(self.movie, analysis, [], provider, content_mode, lang,
                                               goal, text, self.cache, progress, observations=observations,
                                               transcript=cues, report=report_path, min_gap=min_gap,
                                               expand_live=not only_cached, adaptive=adapt)
@@ -701,7 +692,9 @@ class Studio(QMainWindow):
                     local_ai.release_model(provider.model)
                 except RuntimeError:
                     logging.warning("The completed review was retained after a text model unload error.", exc_info=True)
-            return analysis, audio, highlights, clips, script, failed_observations, dialogue_status, omissions
+            settings = dict(self.cinema_settings, omit_auto_audio=not include_highlights)
+            clips = adaptive.native_audio(clips, settings, self.movie.has_audio, self.movie.fps, min_gap)
+            return analysis, audio, clips, script, failed_observations, dialogue_status
 
         def apply(result):
             if action == "analyze":
@@ -709,14 +702,11 @@ class Studio(QMainWindow):
                 self.refresh()
                 self.statusBar().showMessage(f"Analysis cached · {count} scenes · {failed} skipped/failed · dialogue: {transcript_source}")
                 return
-            if not self.approve_audio_omissions(result[-1]):
-                return
             self.record_edit()
-            self.cinema_settings = dict(self.cinema_settings, omit_auto_audio=not include_highlights,
-                                        accepted_omissions=adaptive.audio_structure(self.cinema_settings, result[3])
-                                        if result[-1] else {})
+            self.cinema_settings = dict(self.cinema_settings, native_audio=True, omit_auto_audio=not include_highlights)
             self.drop_generated_voice()
-            self.analysis, self.waves["original"], self.highlights, self.clips, self.script, failed, dialogue_status = result[:-1]
+            self.highlights = []
+            self.analysis, self.waves["original"], self.clips, self.script, failed, dialogue_status = result
             self.director_mode, self.director_language = content_mode, lang
             self.script_approved = False
             self.source_playback = False
@@ -1035,7 +1025,7 @@ class Studio(QMainWindow):
         layout.addLayout(gap_form)
         self.source_gap.valueChanged.connect(lambda _: self.refresh() if hasattr(self, "timeline") else None)
         layout.addWidget(self.button("Save timeline validation report…", self.save_timeline_report))
-        layout.addWidget(self.button("Open audio allocation report…", self.open_audio_allocation))
+        layout.addWidget(self.button("Open previous audio allocation report…", self.open_audio_allocation))
         self.export_button = self.button("Validate and export MP4…", self.export)
         self.export_button.setObjectName("primary")
         layout.addWidget(self.export_button)
@@ -1182,7 +1172,7 @@ class Studio(QMainWindow):
         self.script = []
         self.script_approved = False
         self.drop_generated_voice()
-        self.cinema_settings = {k: v for k, v in self.cinema_settings.items() if not k.startswith("disable_")}
+        self.cinema_settings = {k: v for k, v in self.cinema_settings.items() if k != "native_audio" and not k.startswith("disable_")}
         if self.voice_sync:
             self.voice_sync = None
             self.voice = None
@@ -1293,73 +1283,8 @@ class Studio(QMainWindow):
         self.require_movie()
         path = self.audio_allocation_path()
         if not path.is_file():
-            raise ValueError("Generate or synchronize a review to create an audio allocation report.")
+            raise ValueError("There is no previous audio allocation report for this movie.")
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-
-    def allocate_original_audio(self, analysis, audio, progress, omissions, *, existing=(), script=(),
-                                reserved=(), recording=None, settings=None, vision=None):
-        settings = self.cinema_settings if settings is None else settings
-        audit = []
-        pauses = []
-        if recording and recording.frames:
-            pauses = [(a + b) / (2 * recording.frames) for a, b in narration.quiet_ranges(recording)
-                      if 0 < a < b < recording.frames]
-        chosen = []
-        observations = {}
-        try:
-            if vision is None and script:
-                profile = self.cache / f"vision-provider-{self.source_key}.json"
-                try:
-                    entry = json.loads(profile.read_text(encoding="utf-8"))
-                    model, digest = entry["model"], entry["digest"]
-                except (OSError, ValueError, KeyError, TypeError):
-                    model = ai_settings().value("vision", local_ai.DEFAULT_MODEL, str)
-                    try:
-                        _, installed = local_ai.discover()
-                    except (OSError, RuntimeError, ValueError):
-                        installed = {}
-                    digest = installed.get(model) or installed.get(f"{model}:latest")
-                    if model not in installed and digest:
-                        model = f"{model}:latest"
-                if digest:
-                    vision = local_ai.VisionBatch(self.movie, analysis, self.cache, model, digest)
-            if vision is not None:
-                observations = vision.cached_observations()
-            chosen = adaptive.cinema(self.movie, analysis, audio, self.cache, progress, settings,
-                                     existing, script, self.source_gap.value(), reserved=reserved,
-                                     omissions=omissions, audit=audit, pause_fractions=pauses, observations=observations)
-            return chosen
-        finally:
-            atomic_json(self.audio_allocation_path(), {"source": str(self.movie.path),
-                "candidate_count": len(analysis.candidates), "dialogue_cues": len(audio.captions),
-                "safe_narration_pauses": len(pauses), "sections": audit, "omissions": omissions,
-                "cached_visual_observations": len(observations), "selected_section_count": len(chosen),
-                "source_fps": str(self.movie.fps),
-                "dialogue_status": "timestamped_cues" if audio.captions else "no_timestamped_cues",
-                "selected": self.allocation_intervals(chosen)})
-
-    def allocation_intervals(self, groups):
-        fps = self.movie.fps
-        return [{"role": c.role, "source_frames": [c.start, c.end],
-                 "source_seconds": [float(c.start / fps), float(c.end / fps)],
-                 "picture_frames": [[part.start, part.end] for part in c.picture],
-                 "picture_shot_ids": [part.shot for part in c.picture]} for c in groups if c.movie_audio]
-
-    def complete_audio_allocation_report(self, omissions, *, picture=(), failure=""):
-        path = self.audio_allocation_path()
-        try:
-            report = json.loads(path.read_text(encoding="utf-8"))
-            final = self.allocation_intervals(picture)
-            report.update(synchronization_failure=failure, final_sections=final,
-                          final_section_count=len(final), omissions=omissions)
-            atomic_json(path, report)
-        except (OSError, ValueError):
-            logging.warning("Could not annotate the audio allocation report.", exc_info=True)
-
-    def require_original_proposal(self, clips, omissions):
-        if omissions and not any(clip.movie_audio for clip in clips):
-            raise ValueError("No enabled original-audio section could be placed. The current edit was kept. "
-                             "Open the audio allocation report or select a source passage in Manual highlights.")
 
     def approve_audio_omissions(self, omissions):
         if not omissions:
@@ -1399,33 +1324,15 @@ class Studio(QMainWindow):
                     output.replace(destination)
                 return recording, destination
             omissions = []
-            allocating = False
+            source_clips = clips
+            native = not any(clip.highlight for clip in clips)
             try:
                 notices = []
-                restored = []
-                source_clips = clips
-                if adapt and movie.has_audio and not has_picture_gap(clips) and not self.cinema_settings.get("omit_auto_audio"):
-                    active = [c for c in clips if c.highlight and c.movie_audio]
-                    configured = self.cinema_settings
-                    missing = (any(configured[role.lower()] and not configured.get(f"disable_{role}")
-                                   and not any(c.role == role for c in active) for role in ("Opening", "Ending"))
-                               or sum(c.role not in {"Opening", "Ending"} for c in active) < configured["count"]
-                               or any(not c.picture and c.frames > 5 * movie.fps for c in active))
-                    if missing:
-                        audio = self.waves["original"]
-                        if not audio.peaks:
-                            audio = self.read_movie_evidence(progress)
-                        allocating = True
-                        proposed = self.allocate_original_audio(analysis, audio, progress, omissions,
-                            existing=active, script=script, recording=recording,
-                            reserved=[c for c in clips if not c.movie_audio and c.locked])
-                        replacement = {(c.start, c.end, c.role): c for c in proposed}
-                        source_clips = [c if c not in active
-                                        else replacement[(c.start, c.end, c.role)] for c in clips
-                                        if c not in active or (c.start, c.end, c.role) in replacement]
-                        restored = [c for c in proposed if c.movie_audio and c not in source_clips]
+                if (native and not self.cinema_settings.get("native_audio") and not has_picture_gap(clips)
+                        and not any(clip.movie_audio for clip in clips)):
+                    source_clips = adaptive.native_audio(clips, self.cinema_settings, movie.has_audio, movie.fps, gap)
                 cues = []
-                if script or adapt and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in (*source_clips, *restored)):
+                if script or adapt and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips):
                     try:
                         cues = narration.transcript(recording, parts, captions, self.cache, progress)
                     except (OSError, RuntimeError, ValueError):
@@ -1435,19 +1342,18 @@ class Studio(QMainWindow):
                 if adapt:
                     picture, sections, schedule, length, aligned = adaptive.fit_recording(
                         recording, source_clips, movie, analysis, self.cache, gap, progress, script=script, cues=cues,
-                        notices=notices, omissions=omissions, restored=restored)
+                        notices=notices, omissions=omissions)
                 else:
                     picture, sections, schedule, length, aligned = narration.synchronize(
-                        recording, clips, script, cues, movie, analysis, gap, fit, progress)
-                self.require_original_proposal(picture, omissions)
+                        recording, source_clips, script, cues, movie, analysis, gap, fit, progress)
+                if native and omissions:
+                    raise ValueError("No safe narration boundary could retain every enabled native-audio clip. "
+                                     "Add a narration pause or change the audio mode of the affected clip. "
+                                     + " ".join(omissions))
                 bed = narration.materialize(recording, schedule, length, self.cache)
                 evidence = audio_evidence(bed, self.cache, progress)
             except (OSError, RuntimeError, ValueError) as error:
-                if allocating:
-                    self.complete_audio_allocation_report(omissions, failure=str(error))
                 return recording, str(error)
-            if allocating:
-                self.complete_audio_allocation_report(omissions, picture=picture)
             return recording, (picture, sections, bed, evidence, {
                 "stamp": self.voice_edit_stamp(picture, sections), "schedule": schedule,
                 "length": length, "aligned": aligned, "fit": fit or adapt, "adaptive": adapt, "notices": notices,
@@ -1471,8 +1377,9 @@ class Studio(QMainWindow):
                 self.voice_recording = recording
                 self.clips, self.script, self.voice, self.waves["voice"], self.voice_sync = result[1]
                 self.generated_voice = None
-                self.cinema_settings = dict(self.cinema_settings, accepted_omissions=(
-                    adaptive.audio_structure(self.cinema_settings, self.clips) if result[2] else {}))
+                self.cinema_settings = dict(self.cinema_settings, native_audio=not any(c.highlight for c in self.clips),
+                                            accepted_omissions=adaptive.audio_structure(self.cinema_settings, self.clips)
+                                            if result[2] else {})
                 if self.voice_sync["adaptive"]:
                     active = [c for c in self.clips if c.highlight]
                     self.highlights = [c for c in self.highlights if c not in clips and c not in active] + active
@@ -1552,14 +1459,6 @@ class Studio(QMainWindow):
         if index < 0:
             raise ValueError("Select an original-audio highlight.")
         return index
-
-    def add_highlight(self):
-        role = self.highlight_role.currentText()
-        if role in {"Opening", "Ending"} and any(c.role == role for c in self.highlights):
-            raise ValueError(f"Select the existing {role.lower()} and choose Replace.")
-        if role == "Highlight" and sum(c.role not in {"Opening", "Ending"} for c in self.highlights) >= 3:
-            raise ValueError("A review can contain up to three highlights.")
-        self.read_highlight(None)
 
     def replace_highlight(self):
         self.read_highlight(self.highlight_index())
@@ -1675,44 +1574,30 @@ class Studio(QMainWindow):
         def build(progress):
             analysis = self.analysis or analyze(self.movie, self.cache, progress)
             evidence = self.read_movie_evidence(progress)
-            omissions = []
-            highlights = self.allocate_original_audio(analysis, evidence, progress, omissions,
-                         existing=self.highlights, reserved=locked, recording=self.voice_recording,
-                         settings=dict(self.cinema_settings, omit_auto_audio=False))
-            self.require_original_proposal(highlights, omissions)
-            goal = target
-            if adapt:
-                frames = adaptive.narration_frames(self.voice_recording, self.movie.fps)
-                goal = (frames + sum(c.frames for c in highlights)) / self.movie.fps
-            reserve = 12 * sum(c.role not in {"Opening", "Ending"} for c in highlights) if adapt else 0
-            anchors = [*highlights, *locked]
+            goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
+            # Leave spare ordinary footage for fitting the complete narration after
+            # five short clips switch audio mode.
+            reserve = 25 if adapt and self.movie.has_audio and not self.cinema_settings.get("omit_auto_audio") else 0
             try:
-                clips = assemble(analysis.candidates, anchors, self.movie.fps, analysis.frames,
+                clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
                                  goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt)
             except ValueError:
-                if reserve:
-                    clips = assemble(analysis.candidates, anchors, self.movie.fps, analysis.frames,
-                                     goal, evidence, progress, min_gap=min_gap, adaptive=adapt)
-                elif self.highlights or not highlights or adapt:
+                if not reserve:
                     raise
-                else:
-                    raise ValueError("The requested montage cannot fit the reserved original audio under strict cuts. "
-                                     "Choose another source passage in Manual highlights.")
-            clips = adaptive.bookends(clips)
+                clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
+                                 goal, evidence, progress, min_gap=min_gap, adaptive=adapt)
             validate(clips, self.movie.fps, analysis.frames, has_audio=self.movie.has_audio, min_gap=min_gap)
-            return analysis, evidence, highlights, clips, omissions
+            clips = adaptive.native_audio(clips, self.cinema_settings, self.movie.has_audio, self.movie.fps, min_gap)
+            return analysis, evidence, clips
 
         def apply(result):
-            if not self.approve_audio_omissions(result[-1]):
-                return
             self.record_edit()
             self.script = []
             self.script_approved = False
             self.drop_generated_voice()
-            self.analysis, self.waves["original"], self.highlights, self.clips = result[:-1]
-            self.cinema_settings = dict(self.cinema_settings, omit_auto_audio=False,
-                                        accepted_omissions=adaptive.audio_structure(
-                                            dict(self.cinema_settings, omit_auto_audio=False), self.clips) if result[-1] else {})
+            self.analysis, self.waves["original"], self.clips = result
+            self.highlights = []
+            self.cinema_settings = dict(self.cinema_settings, native_audio=True)
             self.source_playback = False
             self.invalidate_preview()
             self.refresh()
@@ -1800,7 +1685,7 @@ class Studio(QMainWindow):
         self.require_movie(True)
         index = self.entries[self.selected_row()].edit_index
         clip = self.clips[index]
-        if clip.locked or clip.gap or clip.role in {"Opening", "Ending"}:
+        if clip.locked or clip.gap or (clip.highlight and clip.role in {"Opening", "Ending"}):
             raise ValueError("Select an unlocked editable audio clip.")
         changed = replace(clip, muted=not clip.muted) if clip.highlight else replace(clip, original=not clip.original)
         updated = self.clips[:]
@@ -1809,6 +1694,8 @@ class Studio(QMainWindow):
         self.record_edit()
         if clip.highlight:
             self.highlights[self.highlights.index(clip)] = changed
+        else:
+            self.cinema_settings = dict(self.cinema_settings, native_audio=True)
         self.set_clips(updated, record=False)
         self.select_edit(index)
 
@@ -1945,14 +1832,14 @@ class Studio(QMainWindow):
         if any(self.voice_parts) or self.voice:
             self.fill_gap(gap=adaptive.placeholder(clip))
             return
-        edits[index] = replacement(edits, index, self.analysis.candidates,
-                                   fps=self.movie.fps, min_gap=self.source_gap.value())
-        self.check(edits)
-        self.set_clips(edits)
-        self.select_edit(index)
+        candidate = replacement(edits, index, self.analysis.candidates,
+                                fps=self.movie.fps, min_gap=self.source_gap.value())
+        self.replace_picture(index, [candidate], preserve_timing=False)
 
     def replace_picture(self, index, replacements, *, preserve_timing=True):
         old = self.clips[index]
+        if old.original and len(replacements) == 1 and not replacements[0].gap:
+            replacements = [replace(replacements[0], original=True, role=old.role)]
         edits = [*self.clips[:index], *replacements, *self.clips[index + 1:]]
         self.check(edits)
         sync = self.voice_sync if self.voice_sync_valid() else None
@@ -2170,11 +2057,7 @@ class Studio(QMainWindow):
         if self.voice or any(self.voice_parts):
             self.fill_gap(candidate, gap=adaptive.placeholder(self.clips[index]))
             return
-        edits = self.clips.copy()
-        edits[index] = candidate
-        self.check(edits)
-        self.set_clips(edits)
-        self.select_edit(index)
+        self.replace_picture(index, [candidate], preserve_timing=False)
 
     def preview(self, clips, *, assembly=False):
         self.require_movie(True)

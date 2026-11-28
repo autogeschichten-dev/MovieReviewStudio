@@ -7,6 +7,7 @@ from itertools import accumulate
 from pathlib import Path
 from math import ceil
 import re
+import random
 
 from .analysis import fingerprint_highlight
 from .model import adaptive_frames, adjacent_conflict, has_picture_gap, narration_frames as sample_frames, overlaps, validate
@@ -102,8 +103,30 @@ def replace_audio_picture(movie, analysis, cache, edits, index, fragment, min_ga
     raise ValueError("No replacement can preserve this original-audio passage with the required picture separation.")
 
 
+def native_audio(clips, settings, has_audio, fps, min_gap=5):
+    """Mark existing picture edits, sampling one internal clip per timeline region."""
+    if not clips or not has_audio or settings.get("omit_auto_audio"):
+        return clips
+    roles = {}
+    if settings["opening"] and not settings.get("disable_Opening"):
+        roles[0] = "Opening"
+    if len(clips) > 1 and settings["ending"] and not settings.get("disable_Ending"):
+        roles[len(clips) - 1] = "Ending"
+    internal = len(clips) - 2
+    count = min(settings["count"], max(0, internal))
+    for region in range(count):
+        first = 1 + region * internal // count
+        last = 1 + (region + 1) * internal // count
+        options = [i for i in range(first, last)
+                   if all(not adjacent_conflict(clips[index], clips[i], fps, min_gap) for index in roles)]
+        if options:
+            roles[options[random.randrange(len(options))]] = "Highlight"
+    return [replace(clip, original=True, role=roles[i]) if i in roles else clip
+            for i, clip in enumerate(clips)]
+
+
 def audio_structure(settings, clips):
-    if settings.get("omit_auto_audio"):
+    if settings.get("omit_auto_audio") or settings.get("native_audio"):
         return {}
     expected = {"Opening": int(bool(settings["opening"]) and not settings.get("disable_Opening")),
                 "Highlight": settings["count"],

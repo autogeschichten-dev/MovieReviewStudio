@@ -146,7 +146,7 @@ For script timing, use an SRT/VTT timed to the combined recording, a same-name s
 
 The Smart Editor defaults to **Adaptive to Narration** when narration parts are imported. The calculated duration is the measured merged audio plus the opening, intermediate original-audio groups, and ending. MP4 picture duration is rounded up to a complete source-rate frame, preserving the final audio sample. Select **Fixed Duration** to use the established target workflow.
 
-**Original audio…** sets defaults for generation, including a 10-second opening and ending, two 12-second intermediate highlights, and an optional fade to black. Use the inspector and source browser to replace or trim groups already on the timeline. A deleted opening or ending stays disabled for the project until explicitly re-enabled. Cinematic cuts require usable source audio and credible source boundaries. If an intermediate cut cannot align to a verified narration pause, move it or choose a different pause.
+**Original audio…** sets the default audio modes for newly generated edits. The first and last clips use their native audio by default. Three distinct internal clips are picked at random from different parts of the montage. Each plays its own source audio for its exact picture range, capped at five seconds. The timeline inspector toggles native audio on individual clips. Synchronization keeps these choices, including manual toggles and deletions.
 
 Deleting or trimming narrated picture leaves an explicit gap so later narration and cuts stay in place. Use **Auto fill gap** or select a source candidate and choose **Replace clip**. Splitting narrated picture retains one source fragment and makes a gap for the other so adjacent fragments of the same source shot cannot be exported. Gaps remain visible and block export. Use the lock icon to protect a clip, Delete with timeline focus, and Ctrl+Z / Ctrl+Y to undo or redo.
 
@@ -170,18 +170,14 @@ Deleting an individual picture fragment from an independent original-audio group
 
 ### Default original-audio structure
 
-New projects request a 10-second opening, three 12-second intermediate highlights, and a 10-second ending. Saved project settings remain in effect. Fast Montage checks the bookend joins in their final positions, and synchronization searches multiple combinations of verified pauses before proposing an omission. Export requires a matching approval when enabled groups are missing. Use **Merge & Synchronize** to retry missing enabled audio in an existing adaptive project.
+### Native movie audio
 
-### Original-audio allocation report
+The audio choices are applied to the existing montage after picture generation.
+Native audio uses the same source range as each selected clip. Adaptive
+synchronization keeps the complete narration and inserts selected audio at
+verified narration pauses. If a safe boundary cannot retain every enabled clip,
+the current edit is kept. Add a pause or change a clip's audio mode before retrying.
 
-Original-audio picture is reserved before unlocked narrated footage. The allocator screens each requested section independently, then searches for compatible reservations. It can use audible source passages without subtitles. Local faceless footage and cached observations of silent reactions can provide cutaways. Frontal faces with ambiguous speech or motion are screened out, and all picture still goes through strict source-separation validation.
-
-In the Export tab, **Open audio allocation report…** shows the search budget, unique candidates checked, rejection reasons and selected source intervals for each section. Filter counts include repeat evaluations. For a Merge & Synchronize recovery, the report also records the sections that fit and any synchronization failure. If no enabled section can be placed, the current edit stays open. Use the report to identify missing sections and choose a different source passage in **Manual highlights**.
-
-When a passage lacks a complete semantic picture chain, recovery can use a later
-source shot at its exact audio timestamp. Out-of-sync cutaways still require a
-usable local shot or a verified context link and are screened for speech risk.
-The report shows the longest attempted chain and the candidates and pairs that
-passed each check. In **Manual highlights**, choose Opening, Highlight, or
-Ending, set the source timestamp and duration, and click **Add** to recover a
-section. **Replace** retains the role of the selected section.
+Saved reviews with legacy original-audio groups still open with their saved edits
+and can be repaired from the legacy highlight controls. Regenerating the montage
+uses the native-clip workflow.

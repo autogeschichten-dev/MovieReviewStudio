@@ -7,6 +7,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 import json
 import os
+import random
 import shutil
 import wave
 
@@ -97,7 +98,8 @@ class AllocationScaleTests(TestCase):
                 filters = ["-af", "volume=enable='between(t,206.5,208)':volume=0"] if i == 2 else []
                 ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d={duration}", *filters, str(path))
                 parts.append(path)
-            with patch.object(studio, "background", side_effect=lambda _, work, apply, **kw: apply(work(lambda _: None))), \
+            with patch("movie_review_studio.adaptive.random.randrange", side_effect=random.Random(847).randrange), \
+                 patch.object(studio, "background", side_effect=lambda _, work, apply, **kw: apply(work(lambda _: None))), \
                  patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
                  patch.object(studio, "approve_audio_omissions", side_effect=lambda omissions: self.assertFalse(omissions) or True), \
                  patch("movie_review_studio.app.QMessageBox.information"):
@@ -119,10 +121,7 @@ class AllocationScaleTests(TestCase):
             report = json.loads(out.with_suffix(".timeline-validation.json").read_text(encoding="utf-8"))
             self.assertTrue(report["passed"])
             self.assertFalse(report["violations"])
-            allocation = json.loads(studio.audio_allocation_path().read_text(encoding="utf-8"))
-            self.assertEqual(allocation["dialogue_cues"], 0)
-            self.assertEqual(len(allocation["selected"]), 5)
-            self.assertTrue(all(row["counts"]["passages_tried"] for row in allocation["sections"]))
+            self.assertTrue(all(c.original and not c.highlight and c.frames <= 5 for c in groups))
             raw = ffmpeg("-i", str(out), "-an", "-vf", "scale=128:72", "-pix_fmt", "rgb24",
                          "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
             images = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 72, 128, 3)

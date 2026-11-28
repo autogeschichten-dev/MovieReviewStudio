@@ -99,9 +99,9 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
                 timestamp = max(0, movie.offset + float(clip.start / movie.fps))
                 fade = min(round(.012 * RATE), count // 2)
                 edges = f"afade=t=in:ss=0:ns={fade},afade=t=out:ss={count - fade}:ns={fade}"
-                # Decode dialogue once across all the group's video cuts.
+                # Decode the native source interval once, then fit the output sample clock.
                 original = f"aresample={RATE}:async=1:first_pts=0,{limit},{edges}"
-                args = ["-ss", seconds(timestamp), "-i", str(movie.path)]
+                args = ["-ss", seconds(timestamp), "-t", seconds(clip.frames / movie.fps), "-i", str(movie.path)]
                 if mix and "music" in inputs and clip.role != "Ending":
                     path, length = inputs["music"]
                     args += ["-stream_loop", "-1", "-ss", seconds(Fraction(samples(start) % length, RATE)),

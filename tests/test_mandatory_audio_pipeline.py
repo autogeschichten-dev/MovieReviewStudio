@@ -1,5 +1,6 @@
 """Real cached analysis, Fast Montage, synchronization, save/reload and FFmpeg export."""
 import os
+import random
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -44,7 +45,8 @@ class MandatoryAudioPipelineTests(TestCase):
             def inline(_message, work, apply, **_kwargs):
                 apply(work(lambda _: None))
 
-            with patch.object(studio, "background", side_effect=inline), \
+            with patch("movie_review_studio.adaptive.random.randrange", side_effect=random.Random(847).randrange), \
+                 patch.object(studio, "background", side_effect=inline), \
                  patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
                  patch.object(studio, "approve_audio_omissions", side_effect=self.no_omissions), \
                  patch("movie_review_studio.app.QMessageBox.information"):
@@ -53,7 +55,8 @@ class MandatoryAudioPipelineTests(TestCase):
                 self.assertTrue(studio.voice_sync_valid())
                 original = [clip for clip in studio.clips if clip.movie_audio]
                 self.assertEqual([group.role for group in original], ["Opening", "Highlight", "Highlight", "Highlight", "Ending"])
-                self.assertEqual([group.frames for group in original], [10, 12, 12, 12, 10])
+                self.assertTrue(all(group.original and not group.highlight and group.frames <= 5
+                                    for group in original))
                 self.assertEqual(studio.voice_recording.duration, 15.25)
                 self.assertEqual(studio.validation_report()["violations"], [])
                 self.assertEqual(studio.validation_report()["original_audio_visual_exceptions"], 0)
@@ -74,6 +77,13 @@ class MandatoryAudioPipelineTests(TestCase):
                 self.assertEqual(studio.clips, expected)
                 self.assertTrue(studio.voice_sync_valid())
                 self.export_and_verify(studio, root / "reopened.mp4")
+                studio.select_edit(len(studio.clips) - 1)
+                studio.toggle_clip_audio()
+                self.assertFalse(studio.clips[-1].movie_audio)
+                studio.undo()
+                self.assertTrue(studio.clips[-1].movie_audio)
+                studio.redo()
+                self.assertFalse(studio.clips[-1].movie_audio)
             studio.close()
         application.processEvents()
 
@@ -109,8 +119,9 @@ class MandatoryAudioPipelineTests(TestCase):
     def verify_file(self, studio, path):
         info = inspect(path)
         self.assertTrue(info.has_audio)
-        self.assertEqual(frame_clock(info)[0], 72)
-        self.assertEqual(info.duration, 72)
+        expected_frames = sum(clip.frames for clip in studio.clips)
+        self.assertEqual(frame_clock(info)[0], expected_frames)
+        self.assertEqual(info.duration, expected_frames)
         video = ffmpeg("-i", str(path), "-an", "-vf", "scale=128:72", "-pix_fmt", "rgb24",
                        "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
         frames = np.frombuffer(video, dtype=np.uint8).reshape((-1, 72, 128, 3))

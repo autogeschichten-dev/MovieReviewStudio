@@ -3,6 +3,7 @@ from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from movie_review_studio.analysis import (
     Analysis, atomic_json, cutaway_without_visible_speaker, make_clip, observed_face, signature,
 )
 from movie_review_studio.media import Media, ffmpeg, inspect
-from movie_review_studio.model import Clip
+from movie_review_studio.model import Clip, timeline_entries
 from movie_review_studio.render import RATE
 from movie_review_studio.smart import AudioEvidence
 
@@ -87,22 +88,24 @@ class DirectorAudioSyncTests(TestCase):
                     frame[:, 32:96] = face
                 if shot and shot % 29 == 0:
                     frame = prior.copy()
+                prior = frame.copy()
+                for bit in range(11):
+                    frame[:8, bit * 11:(bit + 1) * 11] = 238 if (shot >> bit) & 1 else 16
                 stream.write(frame.tobytes())
-                prior = frame
                 fingerprint = signature(cv2.resize(frame, (320, 180)))
                 candidates.append(make_clip(96 * shot, [fingerprint] * 96, 1.0, shot))
         source = root / "fractional-source.mp4"
         seconds = float(Fraction(1324 * 96, 1) / fps)
         ffmpeg("-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", "128x72",
                "-framerate", "250/1001", "-i", str(raw),
-               "-f", "lavfi", "-i", f"sine=f=367:r={RATE}:d={seconds}",
+               "-f", "lavfi", "-i", rf"aevalsrc=0.20*sin(2*PI*(330+37*mod(floor(t*250/1001)\,11))*t):s={RATE}:d={seconds}",
                "-vf", f"fps={fps}", "-c:v", "libx264", "-preset", "ultrafast",
                "-threads", "2", "-g", "96", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
         return source, Analysis(1324 * 96, 0, candidates, tuple(c.start for c in candidates))
 
     def test_cached_director_then_voice_manager_and_decoded_export(self):
         from PySide6.QtCore import QThreadPool
-        from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QPushButton
+        from PySide6.QtWidgets import QApplication, QDialog, QPushButton
         from movie_review_studio.app import Studio
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -156,20 +159,12 @@ class DirectorAudioSyncTests(TestCase):
                 return {next(iter(schema)): "The picture alternates between the woman and patterned objects."}
 
             def accept_draft_dialog(dialog):
-                # Reproduce a pre-existing AI draft without allocated audio.
-                check = next(c for c in dialog.findChildren(QCheckBox) if "suggested original" in c.text())
-                check.setChecked(False)
                 next(b for b in dialog.findChildren(QPushButton) if b.text() == "Retry Planning Only").click()
                 return QDialog.DialogCode.Accepted
 
-            primary = shot_analysis.highlight_picture
-
-            def recover(*args, **kwargs):
-                if not kwargs.get("fallback"):
-                    raise ValueError("Fixture: high-confidence semantic picture unavailable")
-                return primary(*args, **kwargs)
-
-            with patch.object(shot_analysis, "highlight_picture", side_effect=recover), \
+            with patch.object(adaptive, "cinema", side_effect=AssertionError("Native audio must bypass allocation")), \
+                 patch.object(shot_analysis, "highlight_picture", side_effect=AssertionError("Native audio needs no cutaways")), \
+                 patch.object(adaptive.random, "randrange", side_effect=random.Random(847).randrange), \
                  patch.object(studio, "background", side_effect=inline), \
                  patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
                  patch.object(studio, "approve_audio_omissions", side_effect=lambda omissions: self.assertFalse(omissions) or True), \
@@ -186,8 +181,11 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
                 application.processEvents()
                 self.assertTrue(studio.script)
-                self.assertFalse(any(clip.movie_audio for clip in studio.clips))
-                studio.cinema_settings["omit_auto_audio"] = False
+                selected = [(clip.start, clip.end) for clip in studio.clips if clip.movie_audio]
+                self.assertEqual(len(selected), 5)
+                self.assertEqual(len(set(selected)), 5)
+                self.assertEqual(selected[0], (studio.clips[0].start, studio.clips[0].end))
+                self.assertEqual(selected[-1], (studio.clips[-1].start, studio.clips[-1].end))
                 parts = []
                 for i, duration in enumerate((203.25, 202.5, 414.383)):
                     path = root / f"voice-{i}.wav"
@@ -206,25 +204,23 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertAlmostEqual(studio.voice_recording.duration, 823.133, places=3)
                 originals = [c for c in studio.clips if c.movie_audio]
                 self.assertEqual([c.role for c in originals], ["Opening", "Highlight", "Highlight", "Highlight", "Ending"])
-                self.assertEqual([c.frames for c in originals], [240, 288, 288, 288, 240])
+                self.assertEqual([(c.start, c.end) for c in originals], selected)
+                self.assertTrue(all(not c.highlight and not c.picture for c in originals))
+                self.assertTrue(all(c.frames / movie.fps <= 5 for c in studio.clips))
                 self.assertEqual(studio.validation_report()["violations"], [])
-                allocation = json.loads(studio.audio_allocation_path().read_text(encoding="utf-8"))
-                self.assertEqual(allocation["candidate_count"], 1324)
-                self.assertEqual(allocation["dialogue_cues"], 0)
-                self.assertEqual(allocation["safe_narration_pauses"], 242)
-                self.assertEqual(allocation["cached_visual_observations"], 764)
-                for section in allocation["sections"]:
-                    self.assertTrue(section["fallback_selected"])
-                    self.assertTrue(any(trial["fallback_result"] == "complete"
-                                        for trial in section["fallback_trials"]))
-                self.assertEqual(allocation["selected_section_count"], 5)
-                self.assertEqual(allocation["final_section_count"], 5)
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     studio.export()
             exported = inspect(out)
-            self.assertAlmostEqual(exported.duration, 879.133, delta=2 / movie.fps)
-            ffmpeg("-i", str(out), "-an", "-f", "null", "-")
+            expected_duration = (adaptive.narration_frames(studio.voice_recording, movie.fps)
+                                 + sum(clip.frames for clip in originals)) / movie.fps
+            self.assertAlmostEqual(exported.duration, float(expected_duration), delta=1 / movie.fps)
+            raw_picture = ffmpeg("-i", str(out), "-an", "-vf", "scale=128:72,crop=128:1:0:4:exact=1",
+                                  "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
+            picture = np.frombuffer(raw_picture, dtype=np.uint8).reshape(-1, 128, 3)
+            ids = sum((picture[:, bit * 11 + 5, 0] > 128).astype(int) << bit for bit in range(11))
+            np.testing.assert_array_equal(ids, [frame // 96 for entry in timeline_entries(studio.clips, movie.fps)
+                                               for frame in range(entry.segment.start, entry.segment.end)])
             raw = ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1", binary=True)
             signal = np.frombuffer(raw, dtype="<i2")
             with wave.open(str(studio.voice_recording.path), "rb") as dry, wave.open(str(studio.voice), "rb") as bed:
@@ -241,11 +237,13 @@ class DirectorAudioSyncTests(TestCase):
                     first = round((seconds + .25) * 8000)
                     spectrum = np.abs(np.fft.rfft(signal[first:first + 4000] * fft_window))
                     if clip.movie_audio:
-                        self.assertLessEqual(abs(np.argmax(spectrum) * 2 - 367), 2)
+                        source_hz = 330 + 37 * ((clip.start // 96) % 11)
+                        self.assertLessEqual(abs(np.argmax(spectrum) * 2 - source_hz), 2)
                         self.assertLess(spectrum[550], spectrum.max() * .03)
                     elif spectrum[550] > 10000:
                         voiced_checks += 1
-                        self.assertLess(max(spectrum[182:186]), max(spectrum[550] * .03, 2500))
+                        for hz in range(330, 701, 37):
+                            self.assertLess(max(spectrum[hz // 2 - 1:hz // 2 + 2]), max(spectrum[550] * .05, 2500))
                 cursor += clip.frames
             self.assertGreater(voiced_checks, 100)
             studio.close()
