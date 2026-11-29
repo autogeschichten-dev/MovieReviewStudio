@@ -244,6 +244,11 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
            branding=None, card=None, isolated_native=False) -> Path:
+    preview = destination is None
+    if has_picture_gap(clips):
+        raise ValueError("Fill unresolved picture gaps before rendering.")
+    validate(clips, movie.fps, analysis.frames, final=not preview and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
+             min_gap=min_gap, narration_samples=narration_samples)
     from .production import branding_timing, card_timing
     branding, card = branding or {}, card or {}
     brand_start, brand_frames = branding_timing(clips, movie.fps, branding)
@@ -252,11 +257,6 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
     poster = poster if poster and poster.is_file() else None
     assets = (movie.path, voice, music, brand_path, poster)
-    preview = destination is None
-    if has_picture_gap(clips):
-        raise ValueError("Fill unresolved picture gaps before rendering.")
-    validate(clips, movie.fps, analysis.frames, final=not preview and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
-             min_gap=min_gap, narration_samples=narration_samples)
     entries = timeline_entries(clips, movie.fps)
     identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
