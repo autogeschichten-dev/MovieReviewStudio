@@ -637,6 +637,93 @@ def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap):
     return max((body, rebuilt), key=lambda clips: sum(clip.frames for clip in clips))
 
 
+def part_breaks(recording, count, fps, cues):
+    """Use actual file joins, adding supplied sentence marks where needed."""
+    points = []
+    previous_end = 0
+    for start, _, length in recording.boundaries:
+        if start:
+            aligned = round(int(Fraction(start, RATE) * fps) * RATE / fps)
+            points.append(aligned if previous_end <= aligned <= start else start)
+        previous_end = start + length
+    if len(points) < count:
+        sentences = [round(cue["end"] * RATE) for cue in cues
+                     if cue.get("text", "").rstrip().endswith((".", "?", "!"))
+                     and not any(other["start"] < cue["end"] < other["end"] for other in cues)]
+        supplied = sorted(point for point in set(sentences) - set(points) if 0 < point < recording.frames)
+        points.extend(supplied[:count - len(points)])
+    points = sorted(set(point for point in points if 0 < point < recording.frames))
+    if not points:
+        return []
+    slots = Counter(points[(2 * i + 1) * len(points) // (2 * count)] for i in range(count))
+    return sorted(slots.items())
+
+
+def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks):
+    """Fit narrated blocks to file joins, then use the next valid montage clips as native audio."""
+    fps = movie.fps
+    opening = [clip for clip in clips if clip.movie_audio and clip.role == "Opening"]
+    ending = [clip for clip in clips if clip.movie_audio and clip.role == "Ending"]
+    body = [replace(clip, original=False, role="") if clip.movie_audio else clip
+            for clip in clips if clip not in opening and clip not in ending]
+    audio_count = sum(count for _, count in breaks)
+    cuts = [*breaks, (recording.frames, 0)]
+    starts = [0, *(sample for sample, _ in breaks)]
+    budgets = [ceil(Fraction(stop - start, RATE) * fps) for start, (stop, _) in zip(starts, cuts)]
+    # Allow for whole source fragments consumed by the audio slots and boundary trims.
+    reserve = sum(budgets) + int(5 * fps) * (audio_count + len(breaks))
+    available = sum(clip.frames for clip in body)
+    bookends = opening + ending
+    if available < reserve:
+        body = grow_picture(body, bookends, reserve - available, movie, analysis, min_gap, ())
+        if sum(clip.frames for clip in body) < reserve:
+            body = rebuild_picture(body, bookends, opening, ending, movie, analysis, min_gap)
+
+    progress("Fitting narrated picture to imported part and sentence boundaries…")
+    result = list(opening)
+    for frames, (_, count) in zip(budgets, cuts):
+        first = bisect_left(list(accumulate(clip.frames for clip in body)), frames) + 1
+        if count:
+            for index in range(first, len(body) - count):
+                selected = body[index:index + count]
+                if any(clip.locked or clip.role for clip in selected):
+                    continue
+                try:
+                    fitted = fit_run(body[:index], frames, result[-1] if result else None,
+                                     movie, analysis, cache, min_gap, following=selected[0])
+                    marked = [replace(clip, original=True, role="Highlight") for clip in selected]
+                    validate([*result[-1:], *fitted, *marked, body[index + count]], fps, analysis.frames,
+                             has_audio=movie.has_audio, min_gap=min_gap)
+                except ValueError:
+                    continue
+                result.extend([*fitted, *marked])
+                body = body[index + count:]
+                break
+            else:
+                raise ValueError("The available footage cannot cover a narration section and its native-audio clips under the strict cut rules.")
+        else:
+            if sum(clip.frames for clip in body) < frames:
+                raise ValueError("The available footage cannot cover the final narration section.")
+            result.extend(fit_run(body, frames, result[-1] if result else None, movie, analysis, cache,
+                                  min_gap, following=ending[0] if ending else None))
+    result.extend(ending)
+    validate(result, fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
+    spans, length, _ = positions(result, fps)
+    schedule = []
+    for (position, capacity), start, (stop, _) in zip(spans, starts, cuts, strict=True):
+        if capacity - position < stop - start:
+            raise ValueError("The frame clock cannot retain every narration sample at the selected boundary.")
+        schedule.append((position, start, stop))
+    return result, fitted_evidence(script, result), tuple(schedule), length, False
+
+
+def fitted_evidence(script, result):
+    return [replace(section, evidence=tuple(
+        (clip.start, clip.end, description) for clip in result if not clip.movie_audio
+        for a, b, description in section.evidence if a <= clip.start < clip.end <= b
+    )) for section in script]
+
+
 def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=()):
     """Fit picture first, then insert original audio only at verified narration pauses."""
     from .narration import section_blocks
@@ -646,6 +733,12 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
     if notices is None:
         notices = []
     fps = movie.fps
+    active = [clip for clip in clips if clip.movie_audio and clip.role not in {"Opening", "Ending"}]
+    if (active and not restored and not any(clip.highlight for clip in clips)
+            and all(clip.role == "Highlight" and not clip.locked for clip in active)):
+        breaks = part_breaks(recording, len(active), fps, cues)
+        if breaks:
+            return fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks)
     quiet = voiced_cues(quiet_ranges(recording), cues)
     clips = [*clips, *restored]
     opening = [c for c in clips if c.movie_audio and c.role == "Opening"]
@@ -747,11 +840,7 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
         raise ValueError("The fitted frame clock leaves an uncovered narration sample.")
     schedule = tuple((first, first, min(end, recording.frames)) for first, end in spans if first < recording.frames)
     validate(result, fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
-    sections = [replace(section, evidence=tuple(
-        (clip.start, clip.end, description) for clip in result if not clip.movie_audio
-        for a, b, description in section.evidence if a <= clip.start < clip.end <= b
-    )) for section in sections]
-    return result, sections, schedule, length, aligned
+    return result, fitted_evidence(sections, result), schedule, length, aligned
 
 
 def fit_run(run, frames, previous, movie, analysis, cache, min_gap, *, following=None):

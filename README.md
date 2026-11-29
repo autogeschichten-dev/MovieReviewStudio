@@ -174,9 +174,10 @@ Deleting an individual picture fragment from an independent original-audio group
 
 The audio choices are applied to the existing montage after picture generation.
 Native audio uses the same source range as each selected clip. Adaptive
-synchronization keeps the complete narration and inserts selected audio at
-verified narration pauses. If a safe boundary cannot retain every enabled clip,
-the current edit is kept. Add a pause or change a clip's audio mode before retrying.
+synchronization keeps every narration sample. For automatic native-audio clips,
+imported file joins work even with zero pause. Supplied sentence timings can add
+a join. With fewer joins than internal clips, two clips can play at the same join.
+Each clip keeps its own source audio and must pass strict picture validation.
 
 Saved reviews with legacy original-audio groups still open with their saved edits
 and can be repaired from the legacy highlight controls. Regenerating the montage

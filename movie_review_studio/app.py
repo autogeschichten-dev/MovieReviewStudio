@@ -1263,7 +1263,11 @@ class Studio(QMainWindow):
         return self.adaptive_duration() or bool(self.voice_sync_valid() and self.voice_sync.get("fit"))
 
     def adaptive_samples(self):
-        return self.voice_recording.frames if self.adaptive_duration() and self.voice_recording else None
+        if self.adaptive_duration() and self.voice_recording:
+            if self.voice_sync_valid():
+                return self.voice_sync.get("picture_samples", self.voice_recording.frames)
+            return self.voice_recording.frames
+        return None
 
     def check_managed_narration(self, final=False):
         if has_picture_gap(self.clips):
@@ -1334,11 +1338,12 @@ class Studio(QMainWindow):
                 cues = []
                 if script or adapt and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips):
                     try:
-                        cues = narration.transcript(recording, parts, captions, self.cache, progress)
+                        cues = narration.transcript(recording, parts, captions, self.cache, progress,
+                                                    supplied_only=adapt and native)
                     except (OSError, RuntimeError, ValueError):
                         if not adapt:
                             raise
-                        notices.append("Narration timing cues were unavailable. Verified waveform pauses were used.")
+                        notices.append("Narration timing cues were unavailable. Using imported narration boundaries where available.")
                 if adapt:
                     picture, sections, schedule, length, aligned = adaptive.fit_recording(
                         recording, source_clips, movie, analysis, self.cache, gap, progress, script=script, cues=cues,
@@ -1357,6 +1362,8 @@ class Studio(QMainWindow):
             return recording, (picture, sections, bed, evidence, {
                 "stamp": self.voice_edit_stamp(picture, sections), "schedule": schedule,
                 "length": length, "aligned": aligned, "fit": fit or adapt, "adaptive": adapt, "notices": notices,
+                "picture_samples": int(sum(c.frames for c in picture if not c.movie_audio)
+                                       * narration.RATE / movie.fps),
                 "identities": [part.stamp for part in parts],
             }), omissions
 

@@ -156,7 +156,7 @@ def merge(parts, pause_ms, trim, cache, progress):
     return Recording(destination, cursor, tuple(boundaries))
 
 
-def transcript(recording, parts, captions, cache, progress):
+def transcript(recording, parts, captions, cache, progress, *, supplied_only=False):
     if captions:
         cues = parse_captions(captions.read_text(encoding="utf-8-sig"))
         if not cues:
@@ -177,6 +177,8 @@ def transcript(recording, parts, captions, cache, progress):
             if end > start:
                 cues.append(dict(cue, start=start + position / RATE, end=end + position / RATE))
     else:
+        return cues
+    if supplied_only:
         return cues
     if local_ai.whisper_python():
         result = local_ai.dialogue(SimpleNamespace(path=recording.path, has_audio=True), cache, progress)

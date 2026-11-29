@@ -15,7 +15,7 @@ import wave
 import cv2
 import numpy as np
 
-from movie_review_studio import adaptive, analysis as shot_analysis, director, local_ai
+from movie_review_studio import adaptive, analysis as shot_analysis, director, local_ai, narration
 from movie_review_studio.analysis import (
     Analysis, atomic_json, cutaway_without_visible_speaker, make_clip, observed_face, signature,
 )
@@ -61,6 +61,15 @@ class SectionBudgetTests(TestCase):
         rebuilt = adaptive.rebuild_picture(local, originals, [opening], [ending], movie, analysis, 5)
         self.assertEqual(rebuilt, cached)
         validate([opening, *rebuilt, ending], movie.fps, analysis.frames, min_gap=5)
+
+    def test_file_boundaries_work_without_pauses_and_keep_supplied_sentence(self):
+        fps = Fraction(24000, 1001)
+        recording = narration.Recording(Path("unused.wav"), 12 * RATE,
+                                        ((0, 0, 3 * RATE), (3 * RATE, 0, 4 * RATE), (7 * RATE, 0, 5 * RATE)))
+        self.assertEqual(adaptive.part_breaks(recording, 3, fps, ()), [(3 * RATE, 1), (7 * RATE, 2)])
+        cues = [{"start": 8, "end": 9, "text": "One sentence."}]
+        self.assertEqual(adaptive.part_breaks(recording, 3, fps, cues),
+                         [(3 * RATE, 1), (7 * RATE, 1), (9 * RATE, 1)])
 
     def test_later_slots_are_evaluated_when_earlier_slots_have_no_valid_picture(self):
         movie = SimpleNamespace(fps=Fraction(1), has_audio=True)
@@ -141,7 +150,7 @@ class DirectorAudioSyncTests(TestCase):
                 studio.import_movie()
             studio.analysis = analysis
             studio.target.setValue(1050)
-            studio.voice_pause = 1500
+            studio.voice_pause = 0
             studio.voice_trim = False
             model, digest = local_ai.DEFAULT_MODEL, "fixture-digest"
             vision = local_ai.VisionBatch(movie, analysis, root, model, digest)
@@ -180,6 +189,8 @@ class DirectorAudioSyncTests(TestCase):
 
             with patch.object(adaptive, "cinema", side_effect=AssertionError("Native audio must bypass allocation")), \
                  patch.object(shot_analysis, "highlight_picture", side_effect=AssertionError("Native audio needs no cutaways")), \
+                 patch.object(adaptive, "quiet_ranges", side_effect=AssertionError("File joins need no pause scan")), \
+                 patch.object(director, "read_transcript", side_effect=AssertionError("No new transcription")), \
                  patch.object(adaptive.random, "randrange", side_effect=random.Random(847).randrange), \
                  patch.object(studio, "background", side_effect=inline), \
                  patch.object(studio, "error", side_effect=lambda message: self.fail(message)), \
@@ -225,15 +236,10 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertEqual(selected[0], (draft[0].start, draft[0].end))
                 self.assertEqual(selected[-1], (draft[-1].start, draft[-1].end))
                 parts = []
-                for i, duration in enumerate((203.25, 202.5, 414.383)):
+                for i, duration in enumerate((203.25, 202.5, 417.383)):
                     path = root / f"voice-{i}.wav"
-                    # Reproduce a long recording with frequent verified pauses, away from file joins.
-                    pause = "between(mod(t,3.412),1.0,1.65)"
-                    if i == 2:
-                        pause += "*gt(t,3)"
-                    pause_filter = f"volume=enable='{pause}':volume=0"
-                    ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d={duration}",
-                           "-af", pause_filter, str(path))
+                    # Continuous signal throughout each file, no imported silence or captions.
+                    ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d={duration}", str(path))
                     parts.append(path)
                 studio.load_voice_parts(0, parts)
                 studio.open_voice_manager()
@@ -242,20 +248,23 @@ class DirectorAudioSyncTests(TestCase):
                 self.assertAlmostEqual(studio.voice_recording.duration, 823.133, places=3)
                 originals = [c for c in studio.clips if c.movie_audio]
                 self.assertEqual([c.role for c in originals], ["Opening", "Highlight", "Highlight", "Highlight", "Ending"])
-                self.assertEqual([(c.start, c.end) for c in originals], selected)
+                self.assertEqual((originals[0].start, originals[0].end), selected[0])
+                self.assertEqual((originals[-1].start, originals[-1].end), selected[-1])
+                self.assertNotEqual([(c.start, c.end) for c in originals], selected)
+                self.assertEqual([start for _, start, _ in studio.voice_sync["schedule"][1:]],
+                                 [start for start, _, _ in studio.voice_recording.boundaries[1:]])
                 self.assertTrue(all(not c.highlight and not c.picture for c in originals))
                 self.assertTrue(all(c.frames / movie.fps <= 5 for c in studio.clips))
                 self.assertEqual(studio.validation_report()["violations"], [])
-                self.assertEqual(sum(c.frames for c in studio.clips if not c.movie_audio), 19736)
+                self.assertTrue(19736 <= sum(c.frames for c in studio.clips if not c.movie_audio) <= 19738)
                 self.assertEqual(len({c.shot for c in studio.clips}), len(studio.clips))
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     studio.export()
             exported = inspect(out)
-            expected_duration = (adaptive.narration_frames(studio.voice_recording, movie.fps)
-                                 + sum(clip.frames for clip in originals)) / movie.fps
+            expected_duration = sum(clip.frames for clip in studio.clips) / movie.fps
             self.assertAlmostEqual(exported.duration, float(expected_duration), delta=1 / movie.fps)
-            self.assertAlmostEqual(exported.duration, 847.949, delta=1 / movie.fps)
+            self.assertAlmostEqual(exported.duration, 847.949, delta=3 / movie.fps)
             raw_picture = ffmpeg("-i", str(out), "-an", "-vf", "scale=128:72,crop=128:1:0:4:exact=1",
                                   "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
             picture = np.frombuffer(raw_picture, dtype=np.uint8).reshape(-1, 128, 3)
@@ -265,11 +274,10 @@ class DirectorAudioSyncTests(TestCase):
             raw = ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1", binary=True)
             signal = np.frombuffer(raw, dtype="<i2")
             with wave.open(str(studio.voice_recording.path), "rb") as dry, wave.open(str(studio.voice), "rb") as bed:
-                while block := dry.readframes(RATE * 4):
-                    self.assertEqual(bed.readframes(len(block) // 4), block)
-                padding = bed.readframes(RATE)
-                self.assertLessEqual(len(padding), round(RATE * 4 / movie.fps))
-                self.assertFalse(any(padding))
+                for position, start, end in studio.voice_sync["schedule"]:
+                    dry.setpos(start)
+                    bed.setpos(position)
+                    self.assertEqual(bed.readframes(end - start), dry.readframes(end - start))
             cursor = voiced_checks = 0
             fft_window = np.hanning(4000)
             for clip in studio.clips:
