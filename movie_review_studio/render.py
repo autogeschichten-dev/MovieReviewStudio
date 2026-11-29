@@ -221,20 +221,29 @@ def insert_branding_audio(movie, audio, path, start, frames, enabled, folder):
 
 
 def apply_film_card(movie, video, card, start, frames, preview, folder, output):
+    from PySide6.QtGui import QImage
     from .production import card_image
     still = folder / "film-card.png"
     width, height = dimensions(movie, preview)
     x, y = card_image(width, height, card, still)
+    # Supply an explicit RGBA stream. The bundled FFmpeg may not bind the PNG
+    # image sequence to a complex filter graph on Windows.
+    image = QImage(str(still)).convertToFormat(QImage.Format.Format_RGBA8888)
+    if image.isNull():
+        raise ValueError("The film information graphic could not be prepared.")
+    rgba = folder / "film-card.rgba"
+    rgba.write_bytes(image.constBits())
     first, span = float(start / movie.fps), float(frames / movie.fps)
     fade = min(.45, span / 3)
     # Alpha fades keep the movie visible throughout the slide.
     filters = (
-        f"[1:v]format=rgba,fade=t=in:st=0:d={fade}:alpha=1,"
+        f"[1:v:0]loop=loop=-1:size=1:start=0,trim=duration={span},fade=t=in:st=0:d={fade}:alpha=1,"
         f"fade=t=out:st={span-fade}:d={fade}:alpha=1,setpts=PTS+{first}/TB[card];"
         f"[0:v][card]overlay=x='{x}-12*max(0,1-(t-{first})/{fade})':y={y}:"
         f"enable='gte(t,{first})*lt(t,{first+span})':eof_action=pass:repeatlast=0[v]"
     )
-    ffmpeg("-i", str(video), "-loop", "1", "-framerate", str(movie.fps), "-t", seconds(span), "-i", str(still),
+    ffmpeg("-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
+           "-video_size", f"{image.width()}x{image.height()}", "-framerate", str(movie.fps), "-i", str(rgba),
            "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
            "-c:v", "libx264", "-threads", "3", "-preset", "fast", "-crf", "17", "-fps_mode", "passthrough",
            "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
