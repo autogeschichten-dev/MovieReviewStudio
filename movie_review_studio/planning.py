@@ -29,6 +29,10 @@ class GenerationError(ValueError):
     pass
 
 
+class OutputLimit(GenerationError):
+    pass
+
+
 def repeats(text):
     words = re.findall(r"[^\W_]+", text.casefold())
     for width in range(1, 17):
@@ -171,7 +175,7 @@ class TextPlanner:
             _, installed = local_ai.discover()
             self.model_version += ":" + installed.get(provider.model, "")
         if self.context < 1024:
-            raise ValueError("The selected text model has too little configured context for planning.")
+            raise GenerationError("The selected text model has too little configured context for planning.")
 
     def ask(self, stage, payload, schema, cache, progress, *, attempt=0):
         prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -197,7 +201,7 @@ class TextPlanner:
                 progress(f"{stage} · repetition detected · retrying with stronger repetition penalty")
                 raise GenerationError(f"{stage} repeated phrases until output stalled.")
             if message.get("done_reason") == "length":
-                raise GenerationError(f"{stage} response reached the output limit.")
+                raise OutputLimit(f"{stage} response reached the output limit.")
             try:
                 result = json.loads(raw)
             except (ValueError, TypeError):
@@ -225,6 +229,7 @@ def tokens(text):
 def longest_route(shots, highlights, fps, min_gap):
     """Find the longest chronological route through optional shots and mandatory highlights."""
     # Endings are ranked by duration. Keep back-pointers rather than copying paths.
+    min_gap = max(DEFAULT_SOURCE_GAP, min_gap)
     endings = [(0, None, None)]
     events = [(shot.clip, sid) for sid, shot in shots.items()] + [(clip, None) for clip in highlights]
     for clip, shot_id in sorted(events, key=lambda entry: entry[0].start):
@@ -289,6 +294,25 @@ def fit_route(route, chapters, budgets, model_ids, fps, min_gap, goal, minimum):
     return route
 
 
+def fill_picture(candidates, highlights, fps, source_frames, min_gap, goal, minimum, eligible,
+                 owners, budgets, chapter_at):
+    """Fill from the chronological shot index while retaining evidence as a preference."""
+    pool = dict(eligible)
+    for clip in candidates:
+        if not (0 <= clip.start < clip.end <= source_frames and clip.frames <= 5 * fps):
+            continue
+        sid = f"s{clip.start}"
+        if sid not in pool:
+            pool[sid] = Shot(sid, clip, "", float(clip.start / fps), "")
+            owners[sid] = chapter_at(clip.start)
+    route = longest_route(pool, highlights, fps, min_gap)
+    capacity = sum(clip.frames for clip, _ in route)
+    if capacity < minimum or not route:
+        raise ValueError(f"Available chronological picture: {float(capacity / fps):.3f} s under the strict cut rules. "
+                         f"At least {float(minimum / fps):.3f} s is required.")
+    return fit_route(route, owners, budgets, set(eligible), fps, min_gap, goal, minimum), pool, capacity
+
+
 def cache_target(target):
     if isinstance(target, Fraction):
         if target.denominator == 1:
@@ -298,7 +322,7 @@ def cache_target(target):
 
 
 def reconcile_shortfall(route, eligible, owners, movie, analysis, cache, goal, min_gap, report):
-    """Use a precisely sized prefix of unused, already-grounded footage if it fits."""
+    """Use a precisely sized piece of unused footage if it fits."""
     from .adaptive import bookends, resized
     from .model import overlaps
     missing = goal - sum(clip.frames for clip, _ in route)
@@ -356,7 +380,7 @@ def finalize(directory, movie, analysis, clips, sections, min_gap, adaptive, rep
 
 
 def plan(movie, analysis, highlights, provider, mode, language, target, custom, cache, progress,
-         clips, observations, transcript, custom_parts, report=None, *, min_gap=DEFAULT_SOURCE_GAP, expand=None, expand_live=True, adaptive=False):
+         clips, observations, transcript, custom_parts, report=None, *, min_gap=DEFAULT_SOURCE_GAP, expand=None, adaptive=False):
     from .director import ScriptSection
 
     # Use legacy evidence normalization for the checkpoint key and chapter positions.
@@ -365,7 +389,10 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     goal = math.ceil(target * movie.fps) if adaptive else min(int(FIXED_MAX_SECONDS * movie.fps), round(target * movie.fps))
     remaining = goal - sum(clip.frames for clip in highlights)
     report = report or cache / "ai-planning-diagnostic.jsonl"
-    planner = TextPlanner(provider, report)
+    try:
+        planner = TextPlanner(provider, report)
+    except RuntimeError as error:
+        raise GenerationError(str(error)) from error
     stamp = [VERSION, planner.model_version, planner.context, getattr(provider, "url", ""), mode, language,
              cache_target(target), custom, min_gap, list((sid, row.clip.end, row.text, row.time, row.uncertain) for sid, row in shots.items()),
              [(c.start, c.end) for c in highlights], transcript, str(movie.fps)]
@@ -402,11 +429,11 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     per_group = max(3, min(24, (planner.context - 800) // 155))
     ordered = list(shots.values())
     if not ordered and expand:
-        shots = registry(clips, expand(clips, progress, cache_only=not expand_live), movie, analysis.frames)
+        shots = registry(clips, expand(clips, progress, cache_only=True), movie, analysis.frames)
         ordered = list(shots.values())
         expand = None
     if not ordered:
-        raise ValueError("Maximum achievable duration: 0.000 s of grounded footage. No valid visual observations were available. Use Resume AI Review to check additional scenes.")
+        raise GenerationError("No valid visual observations were available.")
     count = math.ceil(len(ordered) / per_group)
     groups = [ordered[i * len(ordered) // count:(i + 1) * len(ordered) // count] for i in range(count)]
     bounded = []
@@ -426,7 +453,7 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
         groups = [ordered[i * len(ordered) // len(custom_parts):(i + 1) * len(ordered) // len(custom_parts)]
                   for i in range(len(custom_parts))]
         if any(not group for group in groups):
-            raise ValueError("Too few observed shots for the custom script sections.")
+            raise GenerationError("Too few observed shots for the custom script sections.")
 
     def cached_text(stage, field, payload, limit=240, depth=0):
         path = directory / f"{stage}.json"
@@ -442,11 +469,15 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
             try:
                 item = planner.ask(stage, requested, schema_text(field), cache, progress, attempt=attempt).get(field)
                 break
-            except (ValueError, RuntimeError) as error:
+            except RuntimeError as error:
+                raise GenerationError(str(error)) from error
+            except ValueError as error:
                 failure = error
                 record(report, stage=stage, retry=attempt + 1, error=str(error))
                 progress(f"{stage} · recovery attempt {attempt + 1}/2 · {error}")
         if not item:
+            if isinstance(failure, OutputLimit):
+                raise failure
             evidence = requested.get("evidence", [])
             if len(evidence) == 1 and len(evidence[0][0]) > 1:
                 anchors, description, uncertain = evidence[0]
@@ -454,7 +485,7 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
                 evidence = [[anchors[:midpoint], description, uncertain],
                             [anchors[midpoint:], description, uncertain]]
             if depth >= 3 or len(evidence) < 2:
-                raise ValueError(f"{stage} could not complete. Retry resumes from this stage. {failure}") from None
+                raise GenerationError(f"{stage} could not complete. {failure}") from None
             midpoint = len(evidence) // 2
             progress(f"{stage} · splitting evidence into smaller batches")
             parts = [cached_text(f"{stage}-{part}", field, {**payload, "evidence": rows}, depth=depth + 1)
@@ -582,14 +613,18 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
                     progress(f"Chapter {index}/{len(groups)} · {len(valid)} valid · {len(rejected)} invalid · retry {attempt}/1")
                     if text and not rejected and frames_for(valid) >= desired:
                         break
-                except (RuntimeError, ValueError) as error:
+                except RuntimeError as error:
+                    if not text:
+                        raise GenerationError(str(error)) from error
+                    break
+                except ValueError as error:
                     history.append({"reason": str(error)})
                     record(report, chapter=index, attempt=attempt + 1, error=str(error))
         else:
             progress(f"Cache reuse · chapter {index}/{len(groups)} · {len(valid)} valid")
 
         if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"Chapter {index} produced no grounded narration. Retry planning and inspect the diagnostic report.")
+            raise GenerationError(f"Chapter {index} produced no grounded narration.")
         narration_terms = tokens(text)
         model_ids = set(valid) - prior_fallback
         fallback = [sid for sid, shot in candidates.items()
@@ -624,12 +659,10 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     inspected = {f"s{start}" for start in observations}
     inspected.update(shots)
     cut_rejections = 0
-    def report_duration(stage, frames, rejected, capacity=None):
+    def report_duration(stage, frames, rejected):
         values = {"selected_seconds": float(frames / movie.fps),
                   "missing_seconds": float(max(0, goal - frames) / movie.fps),
                   "eligible_candidates": len(eligible), "rejected_candidates": rejected}
-        if capacity is not None:
-            values["maximum_seconds"] = float(capacity / movie.fps)
         record(report, stage=stage, **values)
         progress(f"Duration recovery · {stage} · selected {values['selected_seconds']:.3f} s · "
                  f"missing {values['missing_seconds']:.3f} s · {len(eligible)} eligible · {rejected} rejected")
@@ -645,52 +678,42 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
         report_duration("checking cached evidence", selected_frames, len(inspected - eligible.keys()))
         boundaries = [(a[-1].clip.start + b[0].clip.start) // 2 for a, b in zip(groups, groups[1:])]
         pending = [clip for clip in clips if f"s{clip.start}" not in inspected]
-        cached_only = True
-        while True:
-            route = longest_route(eligible, highlights, movie.fps, min_gap)
-            capacity = sum(clip.frames for clip, _ in route)
-            cut_rejections = len(eligible) - sum(sid is not None for _, sid in route)
-            report_duration(f"checking footage capacity ({float(capacity / movie.fps):.3f} s)",
-                            selected_frames, len(inspected - eligible.keys()) + cut_rejections, capacity)
-            if capacity >= goal or not pending or not expand or (not cached_only and not expand_live):
-                break
-            # Read older caches first, then analyze only as many additional candidates as needed.
-            batch = pending if cached_only else pending[:80]
-            expanded = expand(batch, progress, cache_only=cached_only)
-            if not cached_only:
-                pending = pending[len(batch):]
-                inspected.update(f"s{clip.start}" for clip in batch)
-            extra = registry(batch, expanded, movie, analysis.frames)
-            if cached_only:
-                pending = [clip for clip in pending if clip.start not in expanded]
-                cached_only = False
+        route = longest_route(eligible, highlights, movie.fps, min_gap)
+        if expand and pending and sum(clip.frames for clip, _ in route) < goal:
+            expanded = expand(pending, progress, cache_only=True)
             inspected.update(f"s{start}" for start in expanded)
-            for sid, shot in extra.items():
+            for sid, shot in registry(pending, expanded, movie, analysis.frames).items():
                 index = bisect_right(boundaries, shot.clip.start)
                 if tokens(shot.text) & chapter_rows[index][2]:
                     eligible[sid] = shot
                     owners[sid] = index
-            progress(f"Duration recovery · expanded evidence · {len(pending)} source candidates remaining")
-        if capacity < minimum or (highlights and not route):
-            reason = ("mandatory highlights cannot be connected under the cut rules" if highlights and not route
-                      else f"{len(eligible)} narration-matched candidates, {cut_rejections} excluded by "
-                           "the chronological cut rules")
-            message = (f"Maximum achievable duration with available evidence: {float(capacity / movie.fps):.3f} s. "
-                       f"{reason}. {len(inspected - eligible.keys())} reviewed candidates lacked usable matching evidence.")
-            if pending and not expand_live:
-                message += " Use Resume AI Review to analyze additional candidates."
-            report_duration("exhausted", capacity, len(inspected - eligible.keys()) + cut_rejections, capacity)
-            record(report, stage="duration exhausted", reason=reason, maximum_seconds=float(capacity / movie.fps),
-                   target_seconds=float(goal / movie.fps), unreviewed_candidates=len(clips) - len(inspected))
-            raise ValueError(message)
-        route = fit_route(route, owners, [row[3] for row in chapter_rows],
-                          set().union(*(row[4] for row in chapter_rows)), movie.fps, min_gap, goal, minimum)
+            route = longest_route(eligible, highlights, movie.fps, min_gap)
+        capacity = sum(clip.frames for clip, _ in route)
+        budgets = [row[3] for row in chapter_rows]
+        cut_rejections = len(eligible) - sum(sid is not None for _, sid in route)
+        if capacity < goal:
+            progress("AI-matched footage falls short · filling from the chronological shot index")
+            record(report, stage="chronological picture fallback", matched_seconds=float(capacity / movie.fps))
+            try:
+                route, pool, capacity = fill_picture(
+                    clips, highlights, movie.fps, analysis.frames, min_gap, goal, minimum, eligible,
+                    owners, budgets, lambda start: bisect_right(boundaries, start))
+            except ValueError as error:
+                record(report, stage="duration exhausted", reason=str(error))
+                raise
+            fillers = [sid for _, sid in route if sid is not None and sid not in eligible]
+            record(report, stage="chronological picture selected", shots=fillers,
+                   maximum_seconds=float(capacity / movie.fps))
+            eligible = pool
+        else:
+            route = fit_route(route, owners, budgets,
+                              set().union(*(row[4] for row in chapter_rows)), movie.fps, min_gap, goal, minimum)
     route = reconcile_shortfall(route, eligible, owners, movie, analysis, cache, goal, min_gap, report)
     picked = [clip for clip, _ in route]
     selected_frames = sum(clip.frames for clip in picked)
     report_duration("assembled", selected_frames, len(inspected - eligible.keys()) + cut_rejections)
     if selected_frames > hard_limit:
-        raise ValueError("Valid grounded footage is available, but removing another edit would break a protected cut or underfill the target.")
+        raise ValueError("Valid footage is available, but removing another edit would break a protected cut or underfill the target.")
     selected_by_chapter = [[] for _ in chapter_rows]
     ranges_by_id = dict((sid, clip) for clip, sid in route if sid is not None)
     for clip, sid in route:
@@ -700,7 +723,7 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
             zip(chapter_rows, selected_by_chapter), 1):
         evidence = tuple((ranges_by_id[sid].start, ranges_by_id[sid].end,
                           ("Model observation: " if sid in model_ids else "Fallback evidence match: ") + eligible[sid].text)
-                         for sid in ids)
+                         for sid in ids if eligible[sid].text)
         progress(f"Chapter duration · {index}/{len(chapter_rows)} · "
                  f"{sum(ranges_by_id[sid].frames for sid in ids) / movie.fps:.2f} s of {budget / movie.fps:.2f} s")
         record(report, chapter=index, budget_frames=budget, selected=ids,

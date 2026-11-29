@@ -248,7 +248,7 @@ def sample_group(group):
 
 
 def plan(movie, analysis, highlights, provider, mode, language, target, custom, cache, progress,
-         *, observations=None, transcript=None, report=None, min_gap=DEFAULT_SOURCE_GAP, expand_live=True, adaptive=False):
+         *, observations=None, transcript=None, report=None, min_gap=DEFAULT_SOURCE_GAP, adaptive=False):
     progress("Probing source with Video Recap Skills…")
     metadata = probe.probe_sources([movie.path])
     if not metadata["sources"][0].get("has_video"):
@@ -278,12 +278,37 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     if expand:
         # Match the standalone V3.1.1 Analyze Movie sampling and unchanged observation keys.
         visual = [c for c in analysis.candidates if not c.production_card]
-        observations = observations([c for group in chapters(visual, 16) for c in sample_group(group)], progress)
+        try:
+            observations = observations([c for group in chapters(visual, 16) for c in sample_group(group)], progress)
+        except (OSError, RuntimeError, ValueError) as error:
+            progress(f"Visual observations unavailable · {error}")
+            observations = {}
     if observations is not None:
-        from .planning import plan as plan_grounded
-        return plan_grounded(movie, analysis, highlights, provider, mode, language, target, custom, cache,
-                             progress, candidates, observations, transcript,
-                             custom_parts if mode == "Custom Script" else [], report, min_gap=min_gap, expand=expand, expand_live=expand_live, adaptive=adaptive)
+        from . import planning
+        try:
+            return planning.plan(movie, analysis, highlights, provider, mode, language, target, custom, cache,
+                                 progress, candidates, observations, transcript,
+                                 custom_parts if mode == "Custom Script" else [], report,
+                                 min_gap=min_gap, expand=expand, adaptive=adaptive)
+        except planning.GenerationError as error:
+            progress(f"AI planning unavailable · building chronological picture · {error}")
+            report = report or cache / "ai-planning-diagnostic.jsonl"
+            planning.record(report, stage="deterministic montage", reason=str(error))
+            minimum = goal if adaptive else max(math.ceil(FIXED_GENERATION_MIN_SECONDS * movie.fps),
+                                                goal - int(5 * movie.fps))
+            route, _, capacity = planning.fill_picture(
+                candidates, highlights, movie.fps, analysis.frames, min_gap, goal, minimum, {},
+                {}, [goal], lambda _: 0)
+            timeline = [clip for clip, _ in route]
+            sections = ([ScriptSection(f"part-{i}", part, ()) for i, part in enumerate(custom_parts, 1)]
+                        if mode == "Custom Script" else [])
+            from .adaptive import bookends
+            timeline = bookends(timeline)
+            validate(timeline, movie.fps, analysis.frames, final=not adaptive, has_audio=movie.has_audio, min_gap=min_gap)
+            recap_render.validate_timeline_physical(timeline_document(movie, timeline, sections), strict=True)
+            planning.record(report, stage="deterministic montage assembled", maximum_seconds=float(capacity / movie.fps),
+                            selected_seconds=float(sum(clip.frames for clip in timeline) / movie.fps))
+            return timeline, sections
     all_clips = sorted(highlights, key=lambda c: c.start)
     frame_dir = cache / f"recap-frames-{identity(movie.path)}"
     frame_dir.mkdir(exist_ok=True)

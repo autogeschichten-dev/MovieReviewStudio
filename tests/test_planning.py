@@ -8,10 +8,10 @@ import json
 
 from strict_fixtures import audio_group
 
-from movie_review_studio import local_ai, planning
+from movie_review_studio import director, local_ai, planning
 from movie_review_studio.director import chapters, sample_group
 from movie_review_studio.media import Cancelled, identity
-from movie_review_studio.model import Clip, source_gap
+from movie_review_studio.model import Clip, source_gap, validate
 
 
 class RecoveryTests(TestCase):
@@ -180,15 +180,19 @@ class RecoveryTests(TestCase):
             provider = SimpleNamespace(model="fixture", url="fixture")
             report = root / "duration.jsonl"
 
-            def plan(expand_callback=expand, *, expand_live=False):
+            def plan(expand_callback=expand):
                 return planning.plan(movie, analysis, [highlight], provider, "Cultural Stories", "English",
                                      1050, "", root, messages.append, clips, initial, [], [], report,
-                                     expand=expand_callback, expand_live=expand_live)
+                                     expand=expand_callback)
 
             with patch.object(planning.TextPlanner, "ask", new=ask), \
                  patch.object(planning.recap_render, "validate_timeline_physical"):
-                with self.assertRaisesRegex(ValueError, r"Maximum achievable duration with available evidence: [\d.]+ s"):
-                    plan(None)
+                timeline, sections = plan(None)
+                self.assertGreaterEqual(sum(clip.frames for clip in timeline), 1045)
+                self.assertTrue(any(clip.start >= 169 * 12 for clip in timeline))
+                self.assertFalse(any(start >= 169 * 12 for section in sections for start, _, _ in section.evidence))
+                rows = [json.loads(line) for line in report.read_text().splitlines()]
+                self.assertTrue(any(row.get("stage") == "chronological picture selected" and row["shots"] for row in rows))
             with patch.object(planning.TextPlanner, "ask", side_effect=AssertionError("planning cache missed")), \
                  patch.object(planning.recap_render, "validate_timeline_physical"):
                 timeline, sections = plan()
@@ -209,9 +213,42 @@ class RecoveryTests(TestCase):
 
             with patch.object(planning.TextPlanner, "ask", side_effect=AssertionError("planning cache missed")), \
                  patch.object(planning.recap_render, "validate_timeline_physical"):
-                timeline, _ = plan(live, expand_live=True)
-            self.assertEqual(calls, [True, False, False])
+                timeline, _ = plan(live)
+            self.assertEqual(calls, [True])
             self.assertGreaterEqual(sum(clip.frames for clip in timeline), 1045)
+
+    def test_provider_failure_uses_picture_with_protected_native_audio(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "film.mp4"
+            source.write_bytes(b"fixture")
+            movie = SimpleNamespace(path=source, fps=Fraction(1), width=96, height=64, has_audio=True)
+            clips = [Clip(i, i + 5, 1, (), (), (), shot=i) for i in range(0, 160, 12)]
+            opening = Clip(0, 5, 1, (), (), (), shot=0, original=True, role="Opening")
+            analysis = SimpleNamespace(frames=170, candidates=clips)
+            observation = {"timestamp": 13, "source_in": 12, "source_out": 17,
+                           "description": "A wooden doorway opens."}
+            report = root / "fallback.jsonl"
+            provider = SimpleNamespace(model="qwen", url="fixture")
+
+            def build(goal):
+                return director.plan(movie, analysis, [opening], provider, "Cultural Stories", "English",
+                                     goal, "", root, lambda _: None, observations={12: observation},
+                                     transcript=[], report=report, adaptive=True)
+
+            for error in (RuntimeError("Provider unavailable"), planning.OutputLimit("Qwen reached the output limit")):
+                with self.subTest(error=str(error)), \
+                     patch.object(director.probe, "probe_sources", return_value={"sources": [{"has_video": True}]}), \
+                     patch.object(planning.recap_render, "validate_timeline_physical"), \
+                     patch.object(planning.TextPlanner, "ask", side_effect=error):
+                    timeline, sections = build(40)
+                    self.assertEqual(timeline[0], opening)
+                    self.assertEqual(sum(c.frames for c in timeline), 40)
+                    self.assertEqual(sections, [])
+                    validate(timeline, movie.fps, analysis.frames)
+                    with self.assertRaisesRegex(ValueError, r"Available chronological picture: 70\.000 s"):
+                        build(100)
+            self.assertIn("deterministic montage assembled", report.read_text())
 
     def test_capacity_uses_alternate_cut_and_rejects_repeated_shot(self):
         clips = [

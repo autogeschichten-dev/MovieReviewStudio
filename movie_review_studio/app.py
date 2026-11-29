@@ -810,37 +810,60 @@ class Studio(QMainWindow):
                 raise ValueError("Unlock the protected clips before regenerating the whole review.")
             progress("Scene detection · checking movie analysis")
             analysis = self.analysis or analyze(self.movie, self.cache, progress)
-            _, models = local_ai.discover()
-            if visual_model not in models or "moondream" not in visual_model.lower():
+            try:
+                _, models = local_ai.discover()
+            except RuntimeError:
+                if action == "analyze":
+                    raise
+                models = {}
+            vision_available = visual_model in models and "moondream" in visual_model.lower()
+            if action == "analyze" and not vision_available:
                 raise ValueError(f"Install {visual_model} in Ollama before running visual analysis.")
-            transcript = local_ai.dialogue(self.movie, self.cache, progress, speech_model,
-                                           subtitle_file=chosen_subtitles, ocr=use_ocr, translate=use_translation,
-                                           transcribe=use_speech)
+            try:
+                transcript = local_ai.dialogue(self.movie, self.cache, progress, speech_model,
+                                               subtitle_file=chosen_subtitles, ocr=use_ocr, translate=use_translation,
+                                               transcribe=use_speech)
+            except (OSError, ValueError, RuntimeError) as error:
+                if action == "analyze":
+                    raise
+                progress(f"Dialogue evidence unavailable · {error}")
+                transcript = {"provider": "Unavailable", "segments": []}
             from .dialogue import coverage, missing_dialogue
             dialogue_status = (f"{transcript['provider']} · {len(transcript['segments'])} cues · "
                                f"{coverage(transcript['segments'], self.movie.duration):.1f}% of source time")
-            if not transcript["segments"]:
+            if not transcript["segments"] and transcript["provider"] != "Unavailable":
                 dialogue_status += f" · {missing_dialogue(transcript)}"
             progress(f"Dialogue evidence · {dialogue_status}")
-            audio = (audio_evidence(self.movie.path, self.cache, progress, movie=True, subtitle_source=self.movie.original_path)
-                     if self.movie.has_audio else AudioEvidence())
+            audio = AudioEvidence()
+            if self.movie.has_audio:
+                try:
+                    audio = audio_evidence(self.movie.path, self.cache, progress, movie=True,
+                                           subtitle_source=self.movie.original_path)
+                except (OSError, ValueError, RuntimeError) as error:
+                    if action == "analyze":
+                        raise
+                    progress(f"Source waveform unavailable · {error}")
             cues = transcript["segments"]
             if cues:
                 audio = replace(audio, captions=tuple((float(c["start"]), float(c["end"])) for c in cues))
-            vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
+            vision = (local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
+                      if vision_available else None)
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
-            if adapt and include_highlights and self.movie.has_audio and self.cinema_settings.get("extended"):
-                goal += self.native_reserve()
+            if adapt and include_highlights and self.movie.has_audio:
+                goal += self.native_reserve() if self.cinema_settings.get("extended") else 25
             local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
-            if local_planner:
-                local_ai.release_model(provider.model)
+            if local_planner and vision is not None:
+                try:
+                    local_ai.release_model(provider.model)
+                except RuntimeError as error:
+                    progress(f"Text model unavailable · {error}")
             failed_observations = 0
 
             def observations(clips, report, *, cache_only=None):
                 nonlocal failed_observations
+                if vision is None:
+                    return {}
                 read_only = only_cached or bool(cache_only) or (resume and cache_only is None)
-                if cache_only is False and local_planner and not read_only:
-                    local_ai.release_model(provider.model)
                 try:
                     result = vision.describe(clips, report, observe=report, cache_only=read_only,
                                              allow_empty=cache_only is not None or action != "analyze")
@@ -851,8 +874,11 @@ class Studio(QMainWindow):
                         logging.warning("Could not unload the vision model after failure.")
                     raise
                 if cache_only is not True:
-                    vision.unload()
-                if cache_only is None or not read_only:
+                    try:
+                        vision.unload()
+                    except RuntimeError:
+                        logging.warning("Could not unload the vision model. Retaining completed observations.")
+                if cache_only is None:
                     failed_observations += vision.failed
                 return result
             if action == "analyze":
@@ -864,7 +890,7 @@ class Studio(QMainWindow):
                 clips, script = director.plan(self.movie, analysis, [], provider, content_mode, lang,
                                               goal, text, self.cache, progress, observations=observations,
                                               transcript=cues, report=report_path, min_gap=min_gap,
-                                              expand_live=not only_cached, adaptive=adapt)
+                                              adaptive=adapt)
             except Exception:
                 from .planning import record_exception
                 record_exception(report_path, "AI review")
@@ -899,9 +925,10 @@ class Studio(QMainWindow):
             self.source_playback = False
             self.invalidate_preview()
             self.tabs.setCurrentIndex(1)
-            self.show_script_panel(True)
+            self.show_script_panel(bool(self.script))
             self.refresh()
-            self.statusBar().showMessage(f"AI draft ready · {failed} skipped/failed scenes · dialogue: {dialogue_status}")
+            label = "AI draft ready" if self.script else "Chronological montage ready"
+            self.statusBar().showMessage(f"{label} · {failed} skipped/failed scenes · dialogue: {dialogue_status}")
 
         def failed(message):
             from .planning import record
