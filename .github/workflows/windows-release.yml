@@ -132,6 +132,10 @@ jobs:
               Add-Content $env:GITHUB_STEP_SUMMARY '~~~'
               $failure = (Get-Content $log | Select-String '^(FAIL|ERROR): ' | Select-Object -First 1).Line
               if ($failure) { Write-Host "::error::$failure" }
+              foreach ($detail in (Get-Content $log -Tail 30 | Select-String 'Error:|Exception:|Permission denied|Invalid argument|not found')) {
+                $message = $detail.Line.Replace('%', '%25')
+                Write-Host "::error::$message"
+              }
               exit $result
             }
           }
