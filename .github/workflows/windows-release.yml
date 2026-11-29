@@ -120,7 +120,25 @@ jobs:
           if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
             throw 'The bundled FFmpeg build is missing the NVIDIA encoder.'
           }
-          python -m unittest discover -s tests -v
+          function Invoke-RegressionTests([string]$pattern) {
+            $log = Join-Path $env:RUNNER_TEMP 'regression-tests.log'
+            cmd /c "python -m unittest discover -s tests -p $pattern -v -f > `"$log`" 2>&1"
+            $result = $LASTEXITCODE
+            Get-Content $log
+            if ($result -ne 0) {
+              Add-Content $env:GITHUB_STEP_SUMMARY "### Regression failure ($pattern)"
+              Add-Content $env:GITHUB_STEP_SUMMARY '~~~text'
+              Get-Content $log -Tail 45 | Add-Content $env:GITHUB_STEP_SUMMARY
+              Add-Content $env:GITHUB_STEP_SUMMARY '~~~'
+              $failure = (Get-Content $log | Select-String '^(FAIL|ERROR): ' | Select-Object -First 1).Line
+              if ($failure) { Write-Host "::error::$failure" }
+              exit $result
+            }
+          }
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.0') {
+            Invoke-RegressionTests 'test_production.py'
+          }
+          Invoke-RegressionTests 'test*.py'
 
       - name: Build and zip the portable application
         run: |
