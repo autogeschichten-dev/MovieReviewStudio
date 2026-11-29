@@ -213,15 +213,17 @@ def import_timeline(document, movie, analysis, cache=None, *, min_gap=DEFAULT_SO
 
 
 def read_transcript(movie, cache, progress):
-    sidecar = next((movie.path.with_suffix(ext) for ext in (".srt", ".vtt")
-                    if movie.path.with_suffix(ext).is_file()), None)
+    source = getattr(movie, "original_path", None) or movie.path
+    sidecar = next((source.with_suffix(ext) for ext in (".srt", ".vtt")
+                    if source.with_suffix(ext).is_file()), None)
     stamp = identity(sidecar) if sidecar else "embedded"
     dest = cache / f"recap-transcript-{identity(movie.path)}-{stamp}.json"
     if dest.exists():
         return json.loads(dest.read_text(encoding="utf-8"))
     for provider in (("srt", "embedded", "whisper") if sidecar else ("embedded", "whisper")):
         progress(f"Checking local dialogue evidence · {provider}")
-        result = transcribe.transcribe_media(movie.path, provider=provider, srt_path=sidecar)
+        path = source if provider == "embedded" and source.is_file() else movie.path
+        result = transcribe.transcribe_media(path, provider=provider, srt_path=sidecar)
         if result["status"] == "ok":
             atomic_json(dest, result["segments"])
             return result["segments"]

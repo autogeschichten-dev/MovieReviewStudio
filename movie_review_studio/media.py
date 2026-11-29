@@ -27,6 +27,7 @@ class Media:
     has_audio: bool
     offset: float
     sar: Fraction = Fraction(1)
+    original_path: Path | None = None
 
 
 def tool_path(name: str) -> str:
@@ -63,7 +64,7 @@ def invoke(args: list[str], *, binary: bool = False):
     return stdout if binary else stdout.decode("utf-8", "replace")
 
 
-def inspect(path: Path, *, video: bool = True) -> Media:
+def inspect(path: Path, *, video: bool = True, allow_untimed=False) -> Media:
     data = json.loads(invoke(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]))
     fmt = data["format"]
     has_audio = any(stream["codec_type"] == "audio" for stream in data["streams"])
@@ -77,9 +78,17 @@ def inspect(path: Path, *, video: bool = True) -> Media:
         raise ValueError("The first video stream must contain the movie.")
     if any(item.get("rotation", 0) for item in stream.get("side_data_list", [])):
         raise ValueError("Rotate the source into its display orientation before importing.")
-    fps = Fraction(stream["r_frame_rate"])
-    if not 1 <= fps <= 120:
-        raise ValueError("The movie needs a supported video frame rate between 1 and 120 FPS.")
+    for reported in (stream.get("r_frame_rate"), stream.get("avg_frame_rate")):
+        try:
+            fps = Fraction(reported)
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        if 1 <= fps <= 120:
+            break
+    else:
+        if not allow_untimed:
+            raise ValueError("The movie needs a supported video frame rate between 1 and 120 FPS.")
+        fps = Fraction(0)
     offset = float(stream.get("start_time", 0)) - float(fmt.get("start_time", 0))
     duration = float(stream.get("duration", fmt.get("duration", 0)))
     sar = stream.get("sample_aspect_ratio", "1:1")
@@ -92,21 +101,27 @@ def identity(path: Path) -> str:
     return hashlib.sha256(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
 
 
-def frame_clock(media: Media) -> tuple[int, float]:
+class VariableFrameTiming(ValueError):
+    pass
+
+
+def frame_timestamps(path: Path) -> list[float]:
     output = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
-                     "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0", str(media.path)])
-    timestamps = []
-    for line in output.splitlines():
-        value = line.split(",", 1)[0]
-        if value:
-            timestamps.append(float(value))
+                     "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0", str(path)])
+    values = [line.split(",", 1)[0] for line in output.splitlines()]
+    timestamps = [float(value) for value in values if value and value != "N/A"]
     if not timestamps:
         raise ValueError("The movie has no timestamped frames.")
+    return timestamps
+
+
+def frame_clock(media: Media, timestamps=None) -> tuple[int, float]:
+    timestamps = frame_timestamps(media.path) if timestamps is None else timestamps
     origin = timestamps[0]
     tolerance = min(0.002, 0.2 / float(media.fps))
     for index, timestamp in enumerate(timestamps):
         if abs(timestamp - origin - float(index / media.fps)) > tolerance:
-            raise ValueError("The movie uses variable frame timing. Convert it to constant frame rate before importing.")
+            raise VariableFrameTiming("The movie uses variable frame timing.")
     return len(timestamps), origin
 
 

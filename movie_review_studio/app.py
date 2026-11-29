@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from .analysis import analyze, atomic_json, fingerprint_highlight
 from .media import Cancelled, cancellation, identity, inspect, invoke
 from . import adaptive, director, local_ai, narration
+from .normalize import prepare_movie
 from .ai_settings import AISettingsDialog, model_choices, settings as ai_settings
 from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
@@ -637,7 +638,7 @@ class Studio(QMainWindow):
             if not transcript["segments"]:
                 dialogue_status += f" · {missing_dialogue(transcript)}"
             progress(f"Dialogue evidence · {dialogue_status}")
-            audio = (audio_evidence(self.movie.path, self.cache, progress, movie=True)
+            audio = (audio_evidence(self.movie.path, self.cache, progress, movie=True, subtitle_source=self.movie.original_path)
                      if self.movie.has_audio else AudioEvidence())
             cues = transcript["segments"]
             if cues:
@@ -1054,6 +1055,7 @@ class Studio(QMainWindow):
         self.tabs.setEnabled(False)
         if self.voice_manager:
             self.voice_manager.setEnabled(False)
+        self.progress.setRange(0, 0)
         self.progress.show()
         self.cancel_button.show()
         self.cancel_button.setEnabled(True)
@@ -1087,6 +1089,17 @@ class Studio(QMainWindow):
             if evidence_status:
                 self.evidence_status.setText("   |   ".join(evidence_status.values()))
                 self.evidence_status.show()
+            normalized = re.fullmatch(r"Normalizing source · (\d+)%", text)
+            if normalized:
+                done = int(normalized[1])
+                if stage != "normalize" or done == 0:
+                    stage, stage_start = "normalize", monotonic()
+                self.progress.setRange(0, 100)
+                self.progress.setValue(done)
+                estimate = monotonic() + (monotonic() - stage_start) * (100 - done) / done if done else None
+                show_time()
+                return
+            self.progress.setRange(0, 0)
             numbered = re.search(r"(\d+)\s*(?:/|of)\s*(\d+)", text)
             if numbered:
                 key = text[:numbered.start()].strip()
@@ -1153,11 +1166,11 @@ class Studio(QMainWindow):
             self, "Replace movie", "Importing a different movie clears the current cuts and highlights. Continue?"
         ) != QMessageBox.StandardButton.Yes:
             return
-        def load(_):
-            movie = inspect(Path(path))
+        def load(progress):
+            movie = prepare_movie(Path(path), self.cache, progress)
             return movie, identity(movie.path)
 
-        self.background("Reading movie metadata…", load, self.apply_movie)
+        self.background("Preparing movie source…", load, self.apply_movie)
 
     def apply_movie(self, result):
         self.movie, self.source_key = result
@@ -1172,7 +1185,9 @@ class Studio(QMainWindow):
         self.script = []
         self.script_approved = False
         self.drop_generated_voice()
-        self.cinema_settings = {k: v for k, v in self.cinema_settings.items() if k != "native_audio" and not k.startswith("disable_")}
+        if not self.movie.original_path:
+            self.cinema_settings = {k: v for k, v in self.cinema_settings.items()
+                                    if k != "native_audio" and not k.startswith("disable_")}
         if self.voice_sync:
             self.voice_sync = None
             self.voice = None
@@ -1180,11 +1195,12 @@ class Studio(QMainWindow):
         self.undo_stack.clear()
         self.redo_stack.clear()
         if not self.title.text():
-            self.title.setText(self.movie.path.stem)
+            self.title.setText((self.movie.original_path or self.movie.path).stem)
         self.source_playback = False
         self.invalidate_preview()
         self.refresh()
-        self.statusBar().showMessage("Movie imported. Choose a target and generate a review.")
+        message = "CFR working copy ready." if self.movie.original_path else "Movie imported."
+        self.statusBar().showMessage(f"{message} Choose a target and generate a review.")
 
     def open_voice_manager(self):
         if not self.voice_manager:
@@ -1551,12 +1567,12 @@ class Studio(QMainWindow):
         executable, model = os.getenv("MRS_WHISPER_CLI"), os.getenv("MRS_WHISPER_MODEL")
         whisper = LocalWhisper(Path(executable), Path(model)) if executable and model else None
         try:
-            return audio_evidence(self.movie.path, self.cache, progress, movie=True, transcriber=whisper)
+            return audio_evidence(self.movie.path, self.cache, progress, movie=True, transcriber=whisper, subtitle_source=self.movie.original_path)
         except (OSError, ValueError, RuntimeError) as error:
             if whisper:
                 progress(f"Local transcription unavailable · {error}")
                 try:
-                    return audio_evidence(self.movie.path, self.cache, progress, movie=True)
+                    return audio_evidence(self.movie.path, self.cache, progress, movie=True, subtitle_source=self.movie.original_path)
                 except (OSError, ValueError, RuntimeError):
                     pass
             progress("Audio analysis unavailable. Using visual shot analysis.")
@@ -2259,7 +2275,7 @@ class Studio(QMainWindow):
 
     def refresh(self):
         movie = self.movie
-        self.movie_label.setText(f"{movie.path.name}\n{movie.width} × {movie.height} · {float(movie.fps):.3f} FPS · {clock(movie.duration)}"
+        self.movie_label.setText(f"{(movie.original_path or movie.path).name}\n{movie.width} × {movie.height} · {float(movie.fps):.3f} FPS · {clock(movie.duration)}"
                                  if movie else "No movie imported")
         self.refresh_title()
         adapt = self.adaptive_duration()
@@ -2331,6 +2347,7 @@ class Studio(QMainWindow):
                                         "approved": self.script_approved, "mode": self.director_mode,
                                         "language": self.director_language, "generated_voice": str(self.generated_voice) if self.generated_voice else None},
             "mix": vars(self.mix), "movie": str(self.movie.path), "source_key": self.source_key,
+            "original_movie": str(self.movie.original_path) if self.movie.original_path else None,
             "voice": str(self.voice) if self.voice else None, "music": str(self.music) if self.music else None,
             "voice_manager": {"parts": [str(part.path) if part else None for part in self.voice_parts],
                               "pause": self.voice_pause, "trim": self.voice_trim, "fit": self.voice_fit,
@@ -2356,9 +2373,16 @@ class Studio(QMainWindow):
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
             if payload["version"] not in (1, 2, 3, 4, 5):
                 raise ValueError("Unsupported edit file version.")
-            movie = inspect(Path(payload["movie"]))
-            if identity(movie.path) != payload["source_key"]:
+            source = Path(payload["movie"])
+            if identity(source) != payload["source_key"]:
                 raise ValueError("The saved edit references a different or changed movie file.")
+            if payload.get("original_movie"):
+                movie = replace(inspect(source), original_path=Path(payload["original_movie"]))
+            elif not (payload["clips"] or payload["highlights"]):
+                movie = prepare_movie(source, self.cache, progress)
+                payload["source_key"] = identity(movie.path)
+            else:
+                movie = inspect(source)
             analysis = analyze(movie, self.cache, progress)
             highlights = [
                 replace(fingerprint_highlight(movie, analysis, *item[:2], cache=self.cache,
@@ -2425,7 +2449,7 @@ class Studio(QMainWindow):
             waves = {name: audio_evidence(track, self.cache, progress) if track else AudioEvidence()
                      for name, track in zip(("voice", "music"), tracks)}
             try:
-                waves["original"] = audio_evidence(movie.path, self.cache, progress, movie=True) if movie.has_audio else AudioEvidence()
+                waves["original"] = audio_evidence(movie.path, self.cache, progress, movie=True, subtitle_source=movie.original_path) if movie.has_audio else AudioEvidence()
             except (OSError, ValueError, RuntimeError):
                 waves["original"] = AudioEvidence()
             return payload, movie, analysis, highlights, clips, tracks, waves, manager, parts, recording
@@ -2503,7 +2527,8 @@ class Studio(QMainWindow):
             self.statusBar().showMessage(f"Saved timeline validation report to {destination}")
 
     def check_output_path(self, destination):
-        protected = [self.movie.path if self.movie else None, self.voice, self.music, self.voice_captions,
+        protected = [self.movie.path if self.movie else None, self.movie.original_path if self.movie else None,
+                     self.voice, self.music, self.voice_captions,
                      *(part.path for part in self.voice_parts if part)]
         if destination.resolve() in {item.resolve() for item in protected if item}:
             raise ValueError("Choose a different output path from the imported media.")

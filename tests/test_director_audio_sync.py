@@ -124,7 +124,8 @@ class DirectorAudioSyncTests(TestCase):
         ffmpeg("-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", "128x72",
                "-framerate", "24000/119119", "-i", str(raw),
                "-f", "lavfi", "-i", rf"aevalsrc=0.20*sin(2*PI*(330+37*mod(floor(t*24000/119119)\,11))*t):s={RATE}:d={seconds}",
-               "-vf", f"fps={fps}", "-c:v", "libx264", "-preset", "ultrafast",
+               "-vf", f"fps={fps},select='not(eq(mod(n,119),59))'", "-fps_mode", "vfr",
+               "-c:v", "libx264", "-preset", "ultrafast",
                "-threads", "2", "-g", "119", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
         return source, Analysis(1324 * 119, 0, candidates, tuple(c.start for c in candidates))
 
@@ -138,8 +139,6 @@ class DirectorAudioSyncTests(TestCase):
         with TemporaryDirectory() as work:
             root = Path(work)
             source, analysis = self.source(root)
-            movie = inspect(source)
-            self.assertEqual(movie.fps, Fraction(24000, 1001))
             studio = Studio(root)
             self.addCleanup(studio.close)
             def inline(_, work, apply, **kwargs):
@@ -148,6 +147,9 @@ class DirectorAudioSyncTests(TestCase):
             with patch.object(studio, "background", side_effect=inline), \
                  patch("movie_review_studio.app.QFileDialog.getOpenFileName", return_value=(str(source), "")):
                 studio.import_movie()
+            movie = studio.movie
+            self.assertEqual(movie.original_path, source)
+            self.assertEqual(movie.fps, Fraction(24000, 1001))
             studio.analysis = analysis
             studio.target.setValue(1050)
             studio.voice_pause = 0
@@ -269,7 +271,11 @@ class DirectorAudioSyncTests(TestCase):
                                   "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
             picture = np.frombuffer(raw_picture, dtype=np.uint8).reshape(-1, 128, 3)
             ids = sum((picture[:, bit * 11 + 5, 0] > 128).astype(int) << bit for bit in range(11))
-            np.testing.assert_array_equal(ids, [frame // 119 for entry in timeline_entries(studio.clips, movie.fps)
+            normalized_frames = ffmpeg("-i", str(movie.path), "-an", "-vf", "crop=128:1:0:4:exact=1",
+                                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
+            pixel_rows = np.frombuffer(normalized_frames, dtype=np.uint8).reshape(-1, 128, 3)
+            source_ids = sum((pixel_rows[:, bit * 11 + 5, 0] > 128).astype(int) << bit for bit in range(11))
+            np.testing.assert_array_equal(ids, [source_ids[frame] for entry in timeline_entries(studio.clips, movie.fps)
                                                for frame in range(entry.segment.start, entry.segment.end)])
             raw = ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1", binary=True)
             signal = np.frombuffer(raw, dtype="<i2")

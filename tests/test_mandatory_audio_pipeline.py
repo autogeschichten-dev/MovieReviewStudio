@@ -18,6 +18,12 @@ from movie_review_studio.render import RATE
 @skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class MandatoryAudioPipelineTests(TestCase):
     def test_default_original_audio_survives_generation_export_and_reload(self):
+        self.check_workflow(variable=False)
+
+    def test_normalized_source_survives_fast_montage_export_and_reload(self):
+        self.check_workflow(variable=True)
+
+    def check_workflow(self, *, variable):
         from PySide6.QtWidgets import QApplication, QMessageBox
         from movie_review_studio.app import Studio
 
@@ -30,7 +36,11 @@ class MandatoryAudioPipelineTests(TestCase):
             studio = Studio(root)
             self.addCleanup(studio.close)
             media = inspect(source)
-            studio.apply_movie((media, identity(source)))
+            if variable:
+                vfr = root / "variable.mkv"
+                ffmpeg("-i", str(source), "-vf", "select='not(eq(mod(n,4),2))'",
+                       "-fps_mode", "vfr", "-c:v", "libx264", "-c:a", "copy", str(vfr))
+                source = vfr
             voices = []
             for i, duration in enumerate((3.25, 2.5, 2.5, 2.5)):
                 path = root / f"narration-{i}.wav"
@@ -51,6 +61,23 @@ class MandatoryAudioPipelineTests(TestCase):
                  patch.object(studio, "approve_audio_omissions", side_effect=self.no_omissions), \
                  patch("movie_review_studio.app.QMessageBox.information"):
                 studio.load_voice_parts(0, voices)
+                parts = studio.voice_parts
+                duration = studio.voice_recording.duration
+                settings = studio.cinema_settings.copy()
+                with patch("movie_review_studio.app.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+                    studio.import_movie()
+                self.assertEqual(studio.voice_parts, parts)
+                self.assertEqual(studio.voice_recording.duration, duration)
+                self.assertEqual(studio.music, music)
+                self.assertEqual(studio.cinema_settings, settings)
+                self.assertEqual(studio.source_key, identity(studio.movie.path))
+                if variable:
+                    self.assertEqual(studio.movie.original_path, source)
+                    self.assertNotEqual(studio.movie.path, source)
+                    with self.assertRaises(ValueError):
+                        studio.check_output_path(source)
+                else:
+                    self.assertEqual(studio.movie, media)
                 studio.generate()
                 self.assertTrue(studio.voice_sync_valid())
                 original = [clip for clip in studio.clips if clip.movie_audio]
@@ -75,6 +102,7 @@ class MandatoryAudioPipelineTests(TestCase):
                      patch("movie_review_studio.app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
                     studio.open_project()
                 self.assertEqual(studio.clips, expected)
+                self.assertEqual(studio.movie.original_path, source if variable else None)
                 self.assertTrue(studio.voice_sync_valid())
                 self.export_and_verify(studio, root / "reopened.mp4")
                 studio.select_edit(len(studio.clips) - 1)

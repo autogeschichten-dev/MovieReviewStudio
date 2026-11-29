@@ -182,3 +182,7 @@ Each clip keeps its own source audio and must pass strict picture validation.
 Saved reviews with legacy original-audio groups still open with their saved edits
 and can be repaired from the legacy highlight controls. Regenerating the montage
 uses the native-clip workflow.
+
+### Variable frame rate sources
+
+Import checks the video frame timestamps. CFR media stays on its original path. For VFR, the app builds and validates a separate CFR copy in its local cache, then opens it for the normal AI Director or Fast Montage workflow. Import shows conversion progress and uses NVIDIA encoding when the bundled FFmpeg and driver support it. Otherwise it uses the CPU. Audio tracks retain their timing and are copied when the working container supports the codec. A lossless audio fallback is available for incompatible codecs. Subtitle evidence can still be read from the original movie. Saved edits reference the validated working copy, so retain that file with your local cache. The original movie stays on its original path.

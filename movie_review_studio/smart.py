@@ -45,9 +45,10 @@ def caption_ranges(content):
                  re.findall(clock + r'\s+-->\s+' + clock, content))
 
 
-def audio_evidence(path, cache, progress, *, movie=False, transcriber=None):
-    subtitle = next((path.with_suffix(suffix) for suffix in ('.srt', '.vtt')
-                     if path.with_suffix(suffix).is_file()), None) if movie else None
+def audio_evidence(path, cache, progress, *, movie=False, transcriber=None, subtitle_source=None):
+    subtitle_path = subtitle_source or path
+    subtitle = next((subtitle_path.with_suffix(suffix) for suffix in ('.srt', '.vtt')
+                     if subtitle_path.with_suffix(suffix).is_file()), None) if movie else None
     key = identity(path)
     stamp = identity(subtitle) if subtitle else 'embedded' if movie else 'audio'
     cached = cache / f'evidence-1-{key}-{stamp}.json'
@@ -71,13 +72,14 @@ def audio_evidence(path, cache, progress, *, movie=False, transcriber=None):
         if subtitle:
             captions = caption_ranges(subtitle.read_text(encoding='utf-8-sig', errors='replace'))
         else:
+            subtitle_movie = subtitle_path if subtitle_path.is_file() else path
             streams = json.loads(invoke(['ffprobe', '-v', 'error', '-select_streams', 's',
-                                         '-show_entries', 'stream=index,codec_name', '-of', 'json', str(path)]))
+                                         '-show_entries', 'stream=index,codec_name', '-of', 'json', str(subtitle_movie)]))
             text_codecs = {'subrip', 'ass', 'ssa', 'webvtt', 'mov_text', 'text'}
             for stream in streams.get('streams', []):
                 if stream.get('codec_name') in text_codecs:
                     try:
-                        text = ffmpeg('-i', str(path), '-map', f"0:{stream['index']}", '-f', 'srt', 'pipe:1')
+                        text = ffmpeg('-i', str(subtitle_movie), '-map', f"0:{stream['index']}", '-f', 'srt', 'pipe:1')
                         captions = caption_ranges(text)
                     except RuntimeError:
                         continue

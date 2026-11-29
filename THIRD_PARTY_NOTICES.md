@@ -7,3 +7,5 @@ The vendored scripts have package-relative imports and use the desktop applicati
 The portable ZIP includes the FFmpeg/x264 license and corresponding source in `FFmpeg-Source`. Python package notices are present under `_internal`. eSpeak NG and Whisper are optional separately installed tools. Their voices, models, and service terms are separate from the Video Recap Skills MIT license.
 
 The multi-part narration package also includes LAME 3.100 for MP3 encoding. LAME's corresponding source archive and LGPL notice are in `FFmpeg-Source`, alongside the pinned build script.
+
+The VFR normalization build includes NVIDIA Video Codec interface headers. The pinned header source and license are in `FFmpeg-Source/nv-codec-headers.zip`. Encoding uses the installed NVIDIA driver when available.

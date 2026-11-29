@@ -286,7 +286,9 @@ def dialogue(movie, cache, progress, model="base", *, subtitle_file=None, ocr=Fa
     if model not in {"base", "small"}:
         raise ValueError("Choose base or small for faster-whisper.")
     path = movie.path
-    sidecar = Path(subtitle_file) if subtitle_file else next((path.with_suffix(ext) for ext in (".srt", ".vtt") if path.with_suffix(ext).is_file()), None)
+    source = getattr(movie, "original_path", None) or path
+    sidecar = Path(subtitle_file) if subtitle_file else next(
+        (source.with_suffix(ext) for ext in (".srt", ".vtt") if source.with_suffix(ext).is_file()), None)
     legacy_stamp = ":".join([identity(path), identity(sidecar) if sidecar else "embedded", model,
                              whisper_python(), os.getenv("MRS_WHISPER_CACHE", "")])
     stamp = f"{legacy_stamp}:{ocr}:{translate}"
@@ -294,7 +296,7 @@ def dialogue(movie, cache, progress, model="base", *, subtitle_file=None, ocr=Fa
     progress("Dialogue transcription · checking cached subtitles or transcript")
     if saved.exists():
         return json.loads(saved.read_text(encoding="utf-8"))
-    output = evidence.subtitles(path, sidecar)
+    output = evidence.subtitles(source if source.is_file() else path, sidecar)
     if not output["segments"] and ocr:
         try:
             ocr_output = evidence.ocr_captions(movie, progress)

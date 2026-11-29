@@ -41,6 +41,12 @@ if [[ ${1:-} == --with-lame ]]; then
     link_flags+=" -L$prefix/lib"
 fi
 
+if [[ ${2:-} == --with-nvenc ]]; then
+    fetch_source nv-codec-headers https://github.com/FFmpeg/nv-codec-headers.git 1889e62e2d35ff7aa9baca2bceb14f053785e6f1
+    make -C "$workspace/nv-codec-headers" install PREFIX="$prefix"
+    encoder_flags+=(--enable-ffnvcodec --enable-nvenc)
+fi
+
 (
     cd "$workspace/x264"
     ./configure --host=x86_64-w64-mingw32 --prefix="$prefix" --enable-static --disable-cli --disable-opencl
@@ -63,6 +69,10 @@ git -C "$workspace/ffmpeg" archive --format=zip --prefix=ffmpeg/ \
     -o "$output/source/ffmpeg.zip" HEAD
 git -C "$workspace/x264" archive --format=zip --prefix=x264/ \
     -o "$output/source/x264.zip" HEAD
+if [[ -d "$workspace/nv-codec-headers" ]]; then
+    git -C "$workspace/nv-codec-headers" archive --format=zip --prefix=nv-codec-headers/ \
+        -o "$output/source/nv-codec-headers.zip" HEAD
+fi
 cp "$workspace/ffmpeg/COPYING.GPLv2" "$output/source/"
 if [[ -n ${lame_archive:-} ]]; then
     cp "$lame_archive" "$output/source/"
