@@ -3,9 +3,7 @@ name: Windows x64 package
 on:
   push:
     tags:
-      - 'stage1-windows-v*'
-      - 'stage2-windows-v*'
-      - 'stage3-windows-v*'
+      - 'stage3-windows-v3.5.1-build'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -18,9 +16,10 @@ permissions:
 
 env:
   ZIP_NAME: MovieReviewStudio-Windows-x64.zip
-  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
-  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
+  RELEASE_TAG: stage3-windows-v3.5.1
+  PACKAGE_TAG: v3.5.1
+  REUSE_WINDOWS_MEDIA: 'true'
+  REUSE_LAME_MEDIA: 'true'
 
 jobs:
   build:
@@ -34,7 +33,7 @@ jobs:
           git check-ref-format "refs/tags/$RELEASE_TAG"
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.PACKAGE_TAG }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -73,7 +72,7 @@ jobs:
             $tag = 'stage3-windows-v3.2.1'
             $checksum = '3bf1a7dd79228ba7288f60a108a79a80e83b5745ec197055fca11843b152cb72'
           }
-          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.0') {
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.1') {
             $tag = 'stage3-windows-v3.4.10'
             $checksum = '4ac7a62fac68e6e45021bc51836258a21384305a54bcc43b4359f72baf84e64f'
           }
@@ -107,7 +106,7 @@ jobs:
               throw 'The Windows FFmpeg build is missing the MP3 encoder.'
             }
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.1' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
             throw 'The bundled FFmpeg build is missing the NVIDIA encoder.'
           }
           function Invoke-RegressionTests([string]$pattern) {
@@ -127,7 +126,7 @@ jobs:
               exit $result
             }
           }
-          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.0') {
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.1') {
             Invoke-RegressionTests 'test_production.py'
           }
           Invoke-RegressionTests 'test*.py'
@@ -247,10 +246,10 @@ jobs:
             title="Movie Review Studio V3.4.9 — Narration Part Synchronization"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.10" ]]; then
             title="Movie Review Studio V3.4.10 — Automatic VFR Normalization"
-          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.5.0" ]]; then
-            title="Movie Review Studio V3.5.0 — UNSPOKEN Production Upgrade"
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.5.1" ]]; then
+            title="Movie Review Studio V3.5.1 — Chronological Montage Fallback"
           fi
-          gh release create "$RELEASE_TAG" "$ZIP_NAME" \
+          gh release create "$PACKAGE_TAG" "$ZIP_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" \
             --notes "Extract the ZIP and double-click RUN_WINDOWS.bat or MovieReviewStudio.exe. Keep the extracted folder together."
