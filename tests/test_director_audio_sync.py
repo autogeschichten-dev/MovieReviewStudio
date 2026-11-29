@@ -140,6 +140,7 @@ class DirectorAudioSyncTests(TestCase):
             root = Path(work)
             source, analysis = self.source(root)
             studio = Studio(root)
+            studio.cinema_settings = {"opening": 10, "count": 3, "length": 12, "ending": 10}
             self.addCleanup(studio.close)
             def inline(_, work, apply, **kwargs):
                 apply(work(lambda _: None))

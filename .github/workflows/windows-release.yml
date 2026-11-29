@@ -19,8 +19,8 @@ permissions:
 env:
   ZIP_NAME: MovieReviewStudio-Windows-x64.zip
   RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
-  REUSE_LAME_MEDIA: ${{ (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
+  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
+  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
 
 jobs:
   build:
@@ -83,6 +83,10 @@ jobs:
             $tag = 'stage3-windows-v3.2.1'
             $checksum = '3bf1a7dd79228ba7288f60a108a79a80e83b5745ec197055fca11843b152cb72'
           }
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.5.0') {
+            $tag = 'stage3-windows-v3.4.10'
+            $checksum = '4ac7a62fac68e6e45021bc51836258a21384305a54bcc43b4359f72baf84e64f'
+          }
           curl.exe -fL --retry 3 -o $archive "https://github.com/autogeschichten-dev/MovieReviewStudio/releases/download/$tag/MovieReviewStudio-Windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) {
@@ -113,7 +117,7 @@ jobs:
               throw 'The Windows FFmpeg build is missing the MP3 encoder.'
             }
           }
-          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.4.10' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
             throw 'The bundled FFmpeg build is missing the NVIDIA encoder.'
           }
           python -m unittest discover -s tests -v
@@ -223,6 +227,8 @@ jobs:
             title="Movie Review Studio V3.4.9 — Narration Part Synchronization"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.4.10" ]]; then
             title="Movie Review Studio V3.4.10 — Automatic VFR Normalization"
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.5.0" ]]; then
+            title="Movie Review Studio V3.5.0 — UNSPOKEN Production Upgrade"
           fi
           gh release create "$RELEASE_TAG" "$ZIP_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \

@@ -1,6 +1,6 @@
 # Movie Review Studio
 
-Movie Review Studio is a standalone Windows desktop editor for making one 16–18 minute review montage from a local movie. It uses Python, PySide6, FFmpeg, PySceneDetect and OpenCV. It has no dependency on Movie Montage Studio.
+Movie Review Studio is a standalone Windows desktop editor for making review montages from local movies. It uses Python, PySide6, FFmpeg, PySceneDetect and OpenCV. It has no dependency on Movie Montage Studio.
 
 ## Portable Windows x64 package
 
@@ -186,3 +186,10 @@ uses the native-clip workflow.
 ### Variable frame rate sources
 
 Import checks the video frame timestamps. CFR media stays on its original path. For VFR, the app builds and validates a separate CFR copy in its local cache, then opens it for the normal AI Director or Fast Montage workflow. Import shows conversion progress and uses NVIDIA encoding when the bundled FFmpeg and driver support it. Otherwise it uses the CPU. Audio tracks retain their timing and are copied when the working container supports the codec. A lossless audio fallback is available for incompatible codecs. Subtitle evidence can still be read from the original movie. Saved edits reference the validated working copy, so retain that file with your local cache. The original movie stays on its original path.
+
+## UNSPOKEN production tools
+
+- New projects can use **Extended Native Audio** to build an opening, three internal highlights, and an ending from independent movie fragments. Each fragment keeps its own source audio and stays within five seconds. Set the section durations in the native-audio settings. Existing projects keep their saved settings.
+- Use **Branding Intro** on Import to add your own MP4, MOV, or WebM. The editor inserts it after the opening, can keep its sound, and can remember the path for future projects. Use **Relink** if you move the file.
+- Use **Film Information Manager** to enter metadata and choose a poster. An optional OMDb key enables title and year search. The graphic appears over the film 20 seconds after narration starts by default, displays for eight seconds, and adds no running time.
+- In **Adaptive to Narration**, the final running time is the merged narration plus native-audio sections and the enabled branding intro, rounded to the export frame clock.

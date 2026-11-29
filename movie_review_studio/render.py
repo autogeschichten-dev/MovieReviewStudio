@@ -65,7 +65,7 @@ def audio_spans(clips: list[Clip]) -> list[tuple[bool, int, int]]:
     return spans
 
 
-def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path | None, folder: Path, mix: Mix | None = None, progress=lambda _: None, *, managed_voice=False) -> Path:
+def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path | None, folder: Path, mix: Mix | None = None, progress=lambda _: None, *, managed_voice=False, isolated_native=False) -> Path:
     def samples(frame):
         return round(frame * RATE / movie.fps)
 
@@ -102,7 +102,7 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
                 # Decode the native source interval once, then fit the output sample clock.
                 original = f"aresample={RATE}:async=1:first_pts=0,{limit},{edges}"
                 args = ["-ss", seconds(timestamp), "-t", seconds(clip.frames / movie.fps), "-i", str(movie.path)]
-                if mix and "music" in inputs and clip.role != "Ending":
+                if mix and "music" in inputs and clip.role != "Ending" and not (isolated_native and clip.original):
                     path, length = inputs["music"]
                     args += ["-stream_loop", "-1", "-ss", seconds(Fraction(samples(start) % length, RATE)),
                              "-i", str(path)]
@@ -160,9 +160,10 @@ def preview_chunk(cache: Path, source_key: str, clip: Clip, *, fade=False) -> Pa
 
 
 def render_selection(movie: Media, analysis: Analysis, clips: list[Clip], row: int,
-                     voice: Path | None, music: Path | None, cache: Path, progress, *, mix: Mix | None = None, managed_voice=False, fade_ending=False) -> Path:
+                     voice: Path | None, music: Path | None, cache: Path, progress, *, mix: Mix | None = None, managed_voice=False, fade_ending=False,
+                     isolated_native=False) -> Path:
     entry = timeline_entries(clips, movie.fps)[row]
-    assembly = render(movie, analysis, clips, voice, music, cache, progress, mix=mix, managed_voice=managed_voice, fade_ending=fade_ending)
+    assembly = render(movie, analysis, clips, voice, music, cache, progress, mix=mix, managed_voice=managed_voice, fade_ending=fade_ending, isolated_native=isolated_native)
     destination = cache / f"{assembly.stem}-clip-{row + 1}.mp4"
     if destination.is_file():
         return destination
@@ -184,25 +185,89 @@ def render_selection(movie: Media, analysis: Analysis, clips: list[Clip], row: i
     return destination
 
 
+def render_branding(movie, path, frames, preview, destination):
+    width, height = dimensions(movie, preview)
+    vf = (f"fps={movie.fps},scale='max(2,trunc(min({width},{height}*dar)/2)*2)':"
+          f"'max(2,trunc(min({height},{width}/dar)/2)*2)',setsar=1,"
+          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=stop_mode=clone:stop={frames}")
+    ffmpeg("-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(frames),
+           "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
+           "-crf", "25" if preview else "17", "-pix_fmt", "yuv420p", "-bf", "0",
+           "-video_track_timescale", str(movie.fps.numerator), str(destination))
+
+
+def insert_branding_audio(movie, audio, path, start, frames, enabled, folder):
+    from .media import inspect
+    before = round(start * RATE / movie.fps)
+    length = round((start + frames) * RATE / movie.fps) - before
+    raw = folder / "brand.wav"
+    if enabled and inspect(path).has_audio:
+        ffmpeg("-i", str(path), "-map", "0:a:0", "-vn", "-af",
+               f"aresample={RATE}:async=1:first_pts=0,apad=whole_len={length},atrim=end_sample={length}",
+               "-ar", str(RATE), "-ac", "2", str(raw))
+    else:
+        ffmpeg("-f", "lavfi", "-i", f"anullsrc=r={RATE}:cl=stereo", "-af", f"atrim=end_sample={length}", str(raw))
+    output = folder / "branded-audio.wav"
+    with wave.open(str(output), "wb") as out, wave.open(str(audio), "rb") as base, wave.open(str(raw), "rb") as intro:
+        out.setparams(base.getparams())
+        while before:
+            size = min(before, RATE)
+            out.writeframesraw(base.readframes(size))
+            before -= size
+        for source in (intro, base):
+            while block := source.readframes(RATE):
+                out.writeframesraw(block)
+    return output
+
+
+def apply_film_card(movie, video, card, start, frames, preview, folder, output):
+    from .production import card_image
+    still = folder / "film-card.png"
+    width, height = dimensions(movie, preview)
+    x, y = card_image(width, height, card, still)
+    first, span = float(start / movie.fps), float(frames / movie.fps)
+    fade = min(.45, span / 3)
+    # Alpha fades keep the movie visible throughout the slide.
+    filters = (
+        f"[1:v]format=rgba,fade=t=in:st=0:d={fade}:alpha=1,"
+        f"fade=t=out:st={span-fade}:d={fade}:alpha=1,setpts=PTS+{first}/TB[card];"
+        f"[0:v][card]overlay=x='{x}-12*max(0,1-(t-{first})/{fade})':y={y}:"
+        f"enable='gte(t,{first})*lt(t,{first+span})':eof_action=pass:repeatlast=0[v]"
+    )
+    ffmpeg("-i", str(video), "-loop", "1", "-framerate", str(movie.fps), "-t", seconds(span), "-i", str(still),
+           "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
+           "-c:v", "libx264", "-threads", "3", "-preset", "fast", "-crf", "17", "-fps_mode", "passthrough",
+           "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
+
+
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
-           min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None) -> Path:
+           min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
+           branding=None, card=None, isolated_native=False) -> Path:
+    from .production import branding_timing, card_timing
+    branding, card = branding or {}, card or {}
+    brand_start, brand_frames = branding_timing(clips, movie.fps, branding)
+    overlay_start, overlay_frames = card_timing(clips, movie.fps, branding, card, bool(voice))
+    brand_path = Path(branding["path"]) if brand_frames else None
+    poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
+    poster = poster if poster and poster.is_file() else None
+    assets = (movie.path, voice, music, brand_path, poster)
     preview = destination is None
     if has_picture_gap(clips):
         raise ValueError("Fill unresolved picture gaps before rendering.")
     validate(clips, movie.fps, analysis.frames, final=not preview and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
              min_gap=min_gap, narration_samples=narration_samples)
     entries = timeline_entries(clips, movie.fps)
-    identities = [identity(path) if path else None for path in (movie.path, voice, music)]
+    identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
-                (mix.original, mix.voice, mix.music) if mix else None)
+                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native)
     if managed_voice:
         key_data += ("managed-narration",)
     if fade_ending:
         key_data += ("fade-ending",)
     key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
     destination = destination or cache / f"preview-{key}.mp4"
-    if destination.resolve() in {path.resolve() for path in (movie.path, voice, music) if path}:
+    if destination.resolve() in {path.resolve() for path in assets if path}:
         raise ValueError("Export to a different file from the imported media.")
     if preview and destination.is_file():
         return destination
@@ -211,7 +276,15 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         folder = Path(temporary)
         listing = []
         previous_us = 0
+        brand_added = 0
         for index, entry in enumerate(entries, 1):
+            if brand_frames and entry.position == brand_start:
+                progress("Preparing branding intro…")
+                render_branding(movie, brand_path, brand_frames, preview, folder / "branding.mp4")
+                brand_added = brand_frames
+                end_us = round((entry.position + brand_added) * 1_000_000 / movie.fps)
+                listing.extend(("file 'branding.mp4'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
+                previous_us = end_us
             clip = entry.segment
             progress(f"Rendering video clip {index} of {len(entries)}…")
             name = f"clip-{index:04}.mp4"
@@ -226,23 +299,34 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                     pending = folder / "chunk.mp4"
                     shutil.copyfile(part, pending)
                     pending.replace(cached)
-            end_us = round((entry.position + clip.frames) * 1_000_000 / movie.fps)
+            end_us = round((entry.position + clip.frames + brand_added) * 1_000_000 / movie.fps)
             listing.extend((f"file '{name}'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
             previous_us = end_us
+        if brand_frames and not brand_added:
+            render_branding(movie, brand_path, brand_frames, preview, folder / "branding.mp4")
+            listing.extend(("file 'branding.mp4'", f"duration {seconds(brand_frames / movie.fps)}"))
         concat = folder / "clips.ffconcat"
         concat.write_text("\n".join(listing) + "\n", encoding="ascii")
         progress("Mixing narration, music and original-audio highlights…")
-        audio = audio_track(movie, clips, voice, music, folder, mix, progress, managed_voice=managed_voice)
+        audio = audio_track(movie, clips, voice, music, folder, mix, progress, managed_voice=managed_voice, isolated_native=isolated_native)
+        if brand_frames:
+            audio = insert_branding_audio(movie, audio, brand_path, brand_start, brand_frames,
+                                          branding.get("audio", True), folder)
         intermediate = folder / "result.mp4"
         ffmpeg("-f", "concat", "-safe", "1", "-i", str(concat), "-i", str(audio),
                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
                "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(intermediate))
-        if identities != [identity(path) if path else None for path in (movie.path, voice, music)]:
+        if overlay_frames:
+            progress("Animating the film information graphic…")
+            output = folder / "film-info.mp4"
+            apply_film_card(movie, intermediate, card, overlay_start, overlay_frames, preview, folder, output)
+            intermediate = output
+        if identities != [identity(path) if path else None for path in assets]:
             raise ValueError("An imported file changed during rendering. Import the media again.")
         if not preview:
             streams = json.loads(invoke(["ffprobe", "-v", "error", "-show_entries",
                 "stream=codec_type,nb_frames,duration", "-of", "json", str(intermediate)]))["streams"]
-            expected_frames = sum(clip.frames for clip in clips)
+            expected_frames = sum(clip.frames for clip in clips) + brand_frames
             video = next((stream for stream in streams if stream["codec_type"] == "video"), {})
             sound = next((stream for stream in streams if stream["codec_type"] == "audio"), {})
             expected_seconds = float(expected_frames / movie.fps)

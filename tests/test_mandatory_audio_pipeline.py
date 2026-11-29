@@ -34,6 +34,7 @@ class MandatoryAudioPipelineTests(TestCase):
             source = root / "movie.mp4"
             self.make_movie(root, source)
             studio = Studio(root)
+            studio.cinema_settings = {"opening": 10, "count": 3, "length": 12, "ending": 10}
             self.addCleanup(studio.close)
             media = inspect(source)
             if variable:

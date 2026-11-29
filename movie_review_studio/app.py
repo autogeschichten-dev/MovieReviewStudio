@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from .analysis import analyze, atomic_json, fingerprint_highlight
 from .media import Cancelled, cancellation, identity, inspect, invoke
-from . import adaptive, director, local_ai, narration
+from . import adaptive, director, local_ai, narration, production
 from .normalize import prepare_movie
 from .ai_settings import AISettingsDialog, model_choices, settings as ai_settings
 from .editor import SceneModel, Timeline, TrackLabels, thumbnail
@@ -115,7 +115,12 @@ class Studio(QMainWindow):
         self.movie = self.analysis = self.source_key = None
         self.voice = self.music = None
         self.duration_mode = "auto"
-        self.cinema_settings = {"opening": 10, "count": 3, "length": 12, "ending": 10}
+        self.cinema_settings = {"opening": 20, "count": 3, "length": 15, "ending": 15, "extended": True}
+        try:
+            self.branding = json.loads(ai_settings().value("production/branding", "{}", str))
+        except ValueError:
+            self.branding = {}
+        self.film_card = production.CARD_DEFAULTS.copy()
         self.voice_parts = (None,) * 3
         self.voice_pause, self.voice_trim, self.voice_fit = 250, True, False
         self.voice_captions = self.voice_recording = self.voice_sync = self.voice_manager = None
@@ -284,6 +289,14 @@ class Studio(QMainWindow):
                 row.addWidget(self.button("Clear", clear))
             row.addWidget(label, 1)
             form.addRow(name, row)
+        brand = QHBoxLayout()
+        self.brand_label = QLabel()
+        self.brand_label.setWordWrap(True)
+        brand.addWidget(self.button("Import Branding Video…", self.configure_branding))
+        brand.addWidget(self.button("Preview", self.preview_branding))
+        brand.addWidget(self.brand_label, 1)
+        form.addRow("Branding intro", brand)
+        form.addRow("Film information", self.button("Edit metadata and graphic…", self.configure_film_card))
         self.analyze_button = self.button("Fast Montage", self.generate)
         self.analyze_button.setObjectName("primary")
         self.import_target = TargetDuration()
@@ -302,6 +315,169 @@ class Studio(QMainWindow):
         form.addRow("Analysis", self.analysis_label)
         form.addRow(self.button("Open saved project…", self.open_project))
         return self.panel(form)
+
+    def configure_branding(self):
+        from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Branding intro")
+        form = QFormLayout(dialog)
+        pending = dict(self.branding)
+        label = QLabel()
+        label.setWordWrap(True)
+        enabled = QCheckBox("Enable branding intro")
+        enabled.setChecked(pending.get("enabled", True))
+        audio = QCheckBox("Use Branding Video Audio")
+        audio.setChecked(pending.get("audio", True))
+        remember = QCheckBox("Remember for Future Projects")
+        remember.setChecked(pending.get("remember", False))
+
+        def update():
+            path = pending.get("path")
+            label.setText(f"{Path(path).name} · {clock(pending['duration'])}"
+                          if path and Path(path).is_file() else "Missing file. Relink or remove it." if path else "No branding video")
+
+        def choose():
+            name, _ = QFileDialog.getOpenFileName(dialog, "Import Branding Video", "", "Video (*.mp4 *.mov *.webm)")
+            if name:
+                pending.update(path=name, duration=production.media_duration(Path(name)))
+                enabled.setChecked(True)
+                update()
+
+        def clear():
+            pending.clear()
+            enabled.setChecked(False)
+            update()
+
+        def preview():
+            self.preview_branding(dict(pending, audio=audio.isChecked()))
+            dialog.accept()
+
+        row = QHBoxLayout()
+        for name, action in (("Import / Replace / Relink…", choose), ("Preview", preview), ("Remove", clear)):
+            row.addWidget(self.button(name, action))
+        form.addRow(label)
+        form.addRow(row)
+        for widget in (enabled, audio, remember):
+            form.addRow(widget)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        update()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.record_edit()
+            self.branding = dict(pending, enabled=enabled.isChecked(), audio=audio.isChecked(), remember=remember.isChecked())
+            ai_settings().setValue("production/branding", json.dumps(self.branding if remember.isChecked() else {}))
+            self.invalidate_preview()
+            self.refresh()
+
+    def preview_branding(self, selected=None):
+        branding = selected or self.branding
+        path = Path(branding.get("path", ""))
+        if not path.is_file():
+            raise ValueError("Import or relink a branding video first.")
+        self.load_player(path, "Branding intro", muted=not branding.get("audio", True))
+
+    def configure_film_card(self):
+        from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QInputDialog
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Film Information Manager")
+        form = QFormLayout(dialog)
+        fields = {key: QLineEdit(str(self.film_card.get(key, ""))) for key in production.FIELDS}
+        if not fields["title"].text():
+            fields["title"].setText(self.title.text())
+        if not fields["year"].text() and self.year.value():
+            fields["year"].setText(str(self.year.value()))
+        for key, field in fields.items():
+            form.addRow(production.FIELDS[key], field)
+        poster = QLineEdit(self.film_card.get("poster", ""))
+        key = QLineEdit(ai_settings().value("production/omdb_key", "", str))
+        key.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("OMDb API key (optional)", key)
+        form.addRow("Poster", poster)
+
+        def pick_poster():
+            name, _ = QFileDialog.getOpenFileName(dialog, "Choose movie poster", "", "Images (*.png *.jpg *.jpeg *.webp)")
+            if name and not QPixmap(name).isNull():
+                poster.setText(name)
+
+        def lookup():
+            query = fields["title"].text().strip()
+            if not query:
+                raise ValueError("Enter a film title to search.")
+            api_key = key.text()
+            year = fields["year"].text().strip()
+
+            def results(data):
+                if not dialog.isVisible():
+                    return
+                choices = data.get("Search", [])
+                if not choices:
+                    self.error(data.get("Error", "No films match this title and year."))
+                    return
+                labels = [f"{item['Title']} ({item['Year']}) · {item['imdbID']}" for item in choices]
+                chosen, ok = QInputDialog.getItem(dialog, "Choose film", "Film", labels, editable=False)
+                if ok:
+                    code = choices[labels.index(chosen)]["imdbID"]
+                    self.background("Loading film information…", lambda _: production.movie_details(self.cache, api_key, code), populate)
+
+            def populate(data):
+                if dialog.isVisible():
+                    for name, field in fields.items():
+                        field.setText(data.get(name, ""))
+                    poster.setText(data.get("poster", ""))
+
+            self.background("Searching OMDb…", lambda _: production.lookup(
+                self.cache, api_key, s=query, type="movie", **({"y": year} if year else {})), results)
+
+        enabled = QCheckBox("Enable film information overlay")
+        enabled.setChecked(self.film_card.get("enabled", False))
+        form.addRow(enabled)
+        knobs = {}
+        for name, label, low, high in (("delay", "Delay after narration (seconds)", 0, 300),
+                                       ("duration", "Display duration (seconds)", 1, 60),
+                                       ("scale", "Scale (%)", 50, 140), ("opacity", "Background opacity (%)", 0, 100)):
+            widget = QSpinBox()
+            widget.setRange(low, high)
+            widget.setValue(self.film_card[name])
+            knobs[name] = widget
+            form.addRow(label, widget)
+        position = QComboBox()
+        position.addItems(["Upper left", "Upper right", "Lower left", "Lower right"])
+        position.setCurrentText(self.film_card["position"])
+        form.addRow("Position", position)
+
+        def values():
+            return dict({name: field.text().strip() for name, field in fields.items()},
+                        poster=poster.text().strip(), enabled=enabled.isChecked(), position=position.currentText(),
+                        **{name: widget.value() for name, widget in knobs.items()})
+
+        def preview():
+            with tempfile.TemporaryDirectory(dir=self.cache) as folder:
+                path = Path(folder) / "preview.png"
+                production.card_image(960, 540, values(), path)
+                view = QDialog(dialog)
+                view.setWindowTitle("Film information preview")
+                layout = QVBoxLayout(view)
+                image = QLabel()
+                image.setPixmap(QPixmap(str(path)))
+                layout.addWidget(image)
+                view.exec()
+
+        row = QHBoxLayout()
+        for text, action in (("Search by title and year", lookup), ("Import poster…", pick_poster), ("Preview graphic", preview)):
+            row.addWidget(self.button(text, action))
+        form.addRow(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.record_edit()
+            self.film_card = values()
+            ai_settings().setValue("production/omdb_key", key.text().strip())
+            self.invalidate_preview()
+            self.refresh()
 
     def cut_tab(self):
         layout = QVBoxLayout()
@@ -405,16 +581,24 @@ class Studio(QMainWindow):
         layout = QFormLayout(dialog)
         fields = {}
         for key, title, low, high in (
-            ("opening", "Opening clip audio (0 turns off)", 0, 1),
-            ("count", "Internal clips with native audio", 0, 3),
-            ("ending", "Ending clip audio (0 turns off)", 0, 1),
+            ("opening", "Opening (seconds)", 15, 20),
+            ("count", "Internal native-audio sections", 0, 3),
+            *((f"length_{number}", f"Highlight {number} (seconds)", 10, 15)
+              for number in range(1, 4)),
+            ("ending", "Ending (seconds)", 10, 15),
         ):
             field = QSpinBox()
             field.setRange(low, high)
             disabled = key in {"opening", "ending"} and self.cinema_settings.get(f"disable_{key.title()}")
-            field.setValue(0 if disabled else self.cinema_settings[key])
+            field.setValue(0 if disabled else self.cinema_settings.get(key, self.cinema_settings["length"]))
             fields[key] = field
             layout.addRow(title, field)
+        bookends = {}
+        for role in ("Opening", "Ending"):
+            box = QCheckBox(f"Enable {role.lower()} native audio")
+            box.setChecked(bool(self.cinema_settings[role.lower()]) and not self.cinema_settings.get(f"disable_{role}"))
+            bookends[role] = box
+            layout.addRow(box)
         fade = QCheckBox("Fade ending to black")
         fade.setChecked(self.cinema_settings.get("fade", False))
         layout.addRow(fade)
@@ -425,9 +609,9 @@ class Studio(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.record_edit()
             self.cinema_settings.update({key: item.value() for key, item in fields.items()})
-            self.cinema_settings["fade"] = fade.isChecked()
-            for role in ("Opening", "Ending"):
-                self.cinema_settings[f"disable_{role}"] = not self.cinema_settings[role.lower()]
+            self.cinema_settings.update(extended=True, fade=fade.isChecked())
+            for role, box in bookends.items():
+                self.cinema_settings[f"disable_{role}"] = not box.isChecked()
             self.refresh()
 
     def show_script_panel(self, visible):
@@ -645,6 +829,8 @@ class Studio(QMainWindow):
                 audio = replace(audio, captions=tuple((float(c["start"]), float(c["end"])) for c in cues))
             vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
+            if adapt and include_highlights and self.movie.has_audio and self.cinema_settings.get("extended"):
+                goal += self.native_reserve()
             local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
             if local_planner:
                 local_ai.release_model(provider.model)
@@ -773,7 +959,9 @@ class Studio(QMainWindow):
         section = self.script[index]
         linked = director.placements([section], self.clips, self.movie.fps)[section.id]
         if linked and self.timeline.total:
-            self.seek_timeline(linked[0]["montage_in"] * float(self.movie.fps) / self.timeline.total)
+            frame = linked[0]["montage_in"] * self.movie.fps
+            start, length = self.timeline.branding
+            self.seek_timeline((frame + (length if frame >= start else 0)) / self.timeline.total)
 
     def apply_script_text(self):
         index = self.script_picker.currentIndex()
@@ -907,6 +1095,8 @@ class Studio(QMainWindow):
         tools.addWidget(self.replace_selected)
         tools.addWidget(self.delete_selected)
         layout.addLayout(tools)
+        self.section_button = self.button("Native-audio section…", self.edit_audio_section)
+        layout.addWidget(self.section_button)
         advanced = QHBoxLayout()
         self.clip_tools = {}
         for name, glyph, action in (("Trim start and end", "↔", self.trim_selected), ("Split clip", "✂", self.split_selected),
@@ -1578,6 +1768,11 @@ class Studio(QMainWindow):
             progress("Audio analysis unavailable. Using visual shot analysis.")
             return AudioEvidence()
 
+    def native_reserve(self):
+        config = self.cinema_settings
+        return (sum(config[role.lower()] for role in ("Opening", "Ending") if not config.get(f"disable_{role}"))
+                + sum(config.get(f"length_{i}", config["length"]) for i in range(1, config["count"] + 1)))
+
     def generate(self):
         self.require_movie()
         locked = [clip for clip in self.clips if clip.locked and not clip.highlight]
@@ -1600,7 +1795,9 @@ class Studio(QMainWindow):
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
             # Leave spare ordinary footage for fitting the complete narration after
             # five short clips switch audio mode.
-            reserve = 25 if adapt and self.movie.has_audio and not self.cinema_settings.get("omit_auto_audio") else 0
+            reserve = 0
+            if adapt and self.movie.has_audio and not self.cinema_settings.get("omit_auto_audio"):
+                reserve = self.native_reserve() if self.cinema_settings.get("extended") else 25
             try:
                 clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
                                  goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt)
@@ -1636,7 +1833,8 @@ class Studio(QMainWindow):
         return (self.clips[:], self.highlights[:], self.mix, self.voice, self.music, self.waves.copy(),
                 self.script[:], self.script_approved, self.director_language, self.director_mode, self.generated_voice,
                 self.voice_parts, self.voice_pause, self.voice_trim, self.voice_fit, self.voice_captions,
-                self.voice_recording, self.voice_sync, self.duration_mode, self.cinema_settings.copy())
+                self.voice_recording, self.voice_sync, self.duration_mode, self.cinema_settings.copy(),
+                self.branding.copy(), self.film_card.copy())
 
     def record_edit(self):
         self.undo_stack.append(self.snapshot())
@@ -1648,7 +1846,8 @@ class Studio(QMainWindow):
             (self.clips, self.highlights, self.mix, self.voice, self.music, waves, self.script,
              self.script_approved, self.director_language, self.director_mode, self.generated_voice,
              self.voice_parts, self.voice_pause, self.voice_trim, self.voice_fit, self.voice_captions,
-             self.voice_recording, self.voice_sync, self.duration_mode, self.cinema_settings) = source.pop()
+             self.voice_recording, self.voice_sync, self.duration_mode, self.cinema_settings,
+             self.branding, self.film_card) = source.pop()
             self.waves.update({key: waves[key] for key in ("voice", "music")})
             self.sync_mix()
             self.invalidate_preview()
@@ -1689,6 +1888,58 @@ class Studio(QMainWindow):
         cursor = self.timeline.frame
         if cursor is not None:
             self.timeline_scroll.ensureVisible(round(self.timeline.x_at(cursor)), 0, 80, 0)
+
+    def edit_audio_section(self):
+        from PySide6.QtWidgets import QInputDialog
+        row = self.selected_row()
+        role = self.entries[row].segment.role
+        if self.entries[row].segment.highlight or (role not in {"Opening", "Ending"} and not role.startswith("Highlight ")):
+            raise ValueError("Select a fragment in an extended native-audio section.")
+        chosen = [clip for clip in self.clips if clip.role == role and not clip.highlight]
+        action, ok = QInputDialog.getItem(self, role, "Section action",
+                                        ["Preview", "Enable audio", "Disable audio", "Replace using selected scene", "Delete section"],
+                                        editable=False)
+        if not ok:
+            return
+        if action == "Preview":
+            self.preview(chosen)
+            return
+        if any(c.locked for c in chosen):
+            raise ValueError("Unlock the section's clips before editing it.")
+        indices = [i for i, c in enumerate(self.clips) if c in chosen]
+        if action == "Replace using selected scene":
+            if indices != list(range(indices[0], indices[-1] + 1)):
+                raise ValueError("Move the section fragments together before replacing the section.")
+            anchor = self.selected_candidate()
+            used = [clip for clip in self.clips if clip not in chosen]
+            pool = [candidate for candidate in self.analysis.candidates
+                    if candidate.start >= anchor.start and not candidate.production_card
+                    and not any(adaptive.reuses_picture(candidate, clip) for clip in used)]
+            needed = sum(clip.frames for clip in chosen)
+            replacement_clips = []
+            left = self.clips[indices[0] - 1] if indices[0] else None
+            right = self.clips[indices[-1] + 1] if indices[-1] + 1 < len(self.clips) else None
+            for candidate in pool:
+                if left and adjacent_conflict(left, candidate, self.movie.fps, self.source_gap.value()):
+                    continue
+                if right and adjacent_conflict(candidate, right, self.movie.fps, self.source_gap.value()):
+                    continue
+                piece = adaptive.resized(self.movie, self.analysis, candidate, candidate.start,
+                                         candidate.start + min(needed, candidate.frames), self.cache)
+                left = replace(piece, original=any(c.movie_audio for c in chosen), role=role)
+                replacement_clips.append(left)
+                needed -= left.frames
+                if not needed:
+                    break
+            if needed:
+                raise ValueError("The selected source region has too little compatible footage for this section.")
+            edits = self.clips[:indices[0]] + replacement_clips + self.clips[indices[-1] + 1:]
+        elif action == "Delete section":
+            edits = [clip for clip in self.clips if clip not in chosen]
+        else:
+            edits = [replace(clip, original=action == "Enable audio") if clip in chosen else clip for clip in self.clips]
+        self.check(edits)
+        self.set_clips(edits)
 
     def assign_role(self):
         index = self.entries[self.selected_row()].edit_index
@@ -1775,7 +2026,8 @@ class Studio(QMainWindow):
         self.check_managed_narration()
         self.background("Preparing selected clip…", lambda progress: render_selection(
             self.movie, self.analysis, self.clips, row, self.voice, self.music, self.cache, progress, mix=self.mix,
-            managed_voice=self.voice_sync_valid(), fade_ending=self.cinema_settings.get("fade", False)),
+            managed_voice=self.voice_sync_valid(), fade_ending=self.cinema_settings.get("fade", False),
+            isolated_native=self.cinema_settings.get("extended", False)),
             lambda path: self.load_player(path, f"Selected clip {row + 1}", montage=True, entry=entry))
 
     def select_edit(self, index):
@@ -1823,6 +2075,8 @@ class Studio(QMainWindow):
         else:
             self.inspector_details.setText("Select a clip on the timeline.")
         locked = bool(entry and self.clips[entry.edit_index].locked)
+        self.section_button.setEnabled(bool(entry and not entry.segment.highlight and
+                                           (entry.segment.role in {"Opening", "Ending"} or entry.segment.role.startswith("Highlight "))))
         self.replace_selected.setEnabled(bool(entry) and not locked)
         self.delete_selected.setEnabled(bool(entry) and not locked)
         self.clip_tools["Lock or unlock clip"].setEnabled(bool(entry and not entry.segment.gap))
@@ -2093,7 +2347,9 @@ class Studio(QMainWindow):
         self.background("Preparing preview…", lambda progress: render(self.movie, self.analysis, clips, voice,
                         music, self.cache, progress, mix=self.mix if assembly else None,
                         managed_voice=assembly and self.voice_sync_valid(),
-                        fade_ending=assembly and self.cinema_settings.get("fade", False)), lambda path: self.load_player(
+                        fade_ending=assembly and self.cinema_settings.get("fade", False),
+                        branding=self.branding if assembly else None, card=self.film_card if assembly else None,
+                        isolated_native=self.cinema_settings.get("extended", False)), lambda path: self.load_player(
                         path, label, montage=assembly))
 
     def load_player(self, path, label, *, source=False, montage=False, entry=None, position=0, autoplay=True, muted=False):
@@ -2179,6 +2435,17 @@ class Studio(QMainWindow):
             return
         frame = min(self.timeline.total - 1, max(0, round(fraction * self.timeline.total)))
         self.timeline.set_frame(frame)
+        brand_start, brand_frames = self.timeline.branding
+        if brand_frames and brand_start <= frame < brand_start + brand_frames:
+            self.set_active_clip(None)
+            if self.montage_playback and self.play_entry is None:
+                self.player.setPosition(round(frame * 1000 / self.movie.fps))
+            else:
+                self.load_player(Path(self.branding["path"]), "Branding intro",
+                                 position=round((frame - brand_start) * 1000 / self.movie.fps),
+                                 autoplay=False, muted=not self.branding.get("audio", True))
+            self.playhead.setText("Branding intro")
+            return
         row = self.timeline.row_at(self.timeline.x_at(frame))
         self.set_active_clip(row)
         if self.montage_playback and self.play_entry is None:
@@ -2285,10 +2552,18 @@ class Studio(QMainWindow):
         recording, opening, middle, ending, total = adaptive.duration_totals(
             self.voice_recording, self.clips, movie.fps if movie else 1)
         mode = "Adaptive to Narration" if adapt else "Fixed Duration"
-        count = sum(c.highlight and c.movie_audio and c.role not in {"Opening", "Ending"} for c in self.clips)
+        count = len({c.role for c in self.clips if c.movie_audio and c.role.startswith("Highlight")})
+        brand_start, brand_frames = production.branding_timing(self.clips, movie.fps if movie else 1, self.branding)
+        brand_duration = float(brand_frames / movie.fps) if movie else 0
+        if self.branding.get("path"):
+            asset = Path(self.branding["path"])
+            self.brand_label.setText(f"{asset.name} · {clock(self.branding['duration'])}" if asset.is_file()
+                                     else "Missing branding video · relink")
+        else:
+            self.brand_label.setText("Optional")
         duration_text = (f"{mode} · Narration {clock(recording)} · Opening {clock(opening)} · "
-                         f"Highlights {count} / {clock(middle)} · Ending {clock(ending)} · "
-                         f"{'Calculated final ' + clock(total) if adapt else 'Target ' + clock(self.target.value())}")
+                         f"Highlights {count} / {clock(middle)} · Ending {clock(ending)} · Branding {clock(brand_duration)} · "
+                         f"{'Calculated final ' + clock(total + brand_duration) if adapt else 'Target ' + clock(self.target.value())}")
         self.duration_details.setText(duration_text)
         self.import_duration_details.setText(duration_text)
         part_count = sum(part is not None for part in self.voice_parts)
@@ -2308,14 +2583,18 @@ class Studio(QMainWindow):
         if self.highlights:
             self.highlight_list.setCurrentIndex(max(0, min(index, len(self.highlights) - 1)))
         entries = timeline_entries(self.clips, movie.fps) if movie else []
-        if entries != self.entries or self.browser_source is not self.analysis:
+        if brand_frames:
+            entries = [replace(entry, position=entry.position + brand_frames) if entry.position >= brand_start else entry
+                       for entry in entries]
+        if entries != self.entries or self.browser_source is not self.analysis or self.timeline.branding != (brand_start, brand_frames):
             self.entries = entries
+            self.timeline.branding = brand_start, brand_frames
             self.timeline.set_clips([entry.segment for entry in entries])
             self.selected_clip_row = min(self.selected_clip_row, len(entries) - 1)
         self.update_edit_controls()
         self.refresh_scenes()
         self.refresh_script()
-        cursor = sum(clip.frames for clip in self.clips)
+        cursor = sum(clip.frames for clip in self.clips) + brand_frames
         self.timeline.update_regions()
         self.track_labels.update()
         self.total_label.setText(f"{clock(cursor / movie.fps if movie else 0)} total")
@@ -2342,7 +2621,7 @@ class Studio(QMainWindow):
         self.check_output_path(destination)
         linked = director.placements(self.script, self.clips, self.movie.fps)
         atomic_json(destination, {
-            "version": 5, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
+            "version": 5, "branding": self.branding, "film_card": self.film_card, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
             "minimum_source_gap_seconds": self.source_gap.value(), "director": {"sections": [dict(s.json_row(), placements=linked[s.id]) for s in self.script],
                                         "approved": self.script_approved, "mode": self.director_mode,
                                         "language": self.director_language, "generated_voice": str(self.generated_voice) if self.generated_voice else None},
@@ -2457,6 +2736,8 @@ class Studio(QMainWindow):
         def apply(result):
             (payload, self.movie, self.analysis, self.highlights, self.clips, tracks, self.waves,
              manager, parts, self.voice_recording) = result
+            self.branding = payload.get("branding", {})
+            self.film_card = dict(production.CARD_DEFAULTS, **payload.get("film_card", {}))
             self.duration_mode = payload.get("duration_mode", "auto")
             self.cinema_settings = payload.get("cinema", {"opening": 10, "count": 3, "length": 12, "ending": 10})
             self.voice_parts = parts + (None,) * max(0, 3 - len(parts))
@@ -2512,9 +2793,21 @@ class Studio(QMainWindow):
         self.background("Checking exported video…", work, done)
 
     def validation_report(self):
-        return timeline_validation_report(self.clips, self.movie.fps, self.analysis.frames,
+        report = timeline_validation_report(self.clips, self.movie.fps, self.analysis.frames,
                                           has_audio=self.movie.has_audio, min_gap=self.source_gap.value(),
                                           fitted_duration=self.fitted_narration(), narration_samples=self.adaptive_samples())
+        fps = self.movie.fps
+        start, length = production.branding_timing(self.clips, fps, self.branding)
+        if length:
+            report["branding"] = {"start_frame": start, "frames": length}
+            report["duration_seconds"] += float(length / fps)
+            for fragment in report["fragments"]:
+                if fragment["timeline_start_frame"] >= start:
+                    fragment["timeline_start_frame"] += length
+        start, length = production.card_timing(self.clips, fps, self.branding, self.film_card, bool(self.voice))
+        if length:
+            report["film_information"] = {"start_frame": start, "frames": length}
+        return report
 
     def save_timeline_report(self):
         self.require_movie(True)
@@ -2529,6 +2822,7 @@ class Studio(QMainWindow):
     def check_output_path(self, destination):
         protected = [self.movie.path if self.movie else None, self.movie.original_path if self.movie else None,
                      self.voice, self.music, self.voice_captions,
+                     *(Path(path) for path in (self.branding.get("path"), self.film_card.get("poster")) if path),
                      *(part.path for part in self.voice_parts if part)]
         if destination.resolve() in {item.resolve() for item in protected if item}:
             raise ValueError("Choose a different output path from the imported media.")
@@ -2558,7 +2852,8 @@ class Studio(QMainWindow):
             output = render(self.movie, self.analysis, self.clips, self.voice, self.music, self.cache, progress,
                             destination=destination, mix=self.mix, min_gap=min_gap,
                             managed_voice=self.voice_sync_valid(), fitted_duration=self.fitted_narration(),
-                            fade_ending=self.cinema_settings.get("fade", False), narration_samples=self.adaptive_samples())
+                            fade_ending=self.cinema_settings.get("fade", False), narration_samples=self.adaptive_samples(),
+                            branding=self.branding, card=self.film_card, isolated_native=self.cinema_settings.get("extended", False))
             atomic_json(report_path, report)
             return output
 

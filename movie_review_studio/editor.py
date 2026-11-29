@@ -18,7 +18,7 @@ GREEN = '#387b58'
 PURPLE = '#734f99'
 LABEL_WIDTH = 5
 RULER_HEIGHT = 25
-TRACK_HEIGHTS = (57, 29, 29, 29)
+TRACK_HEIGHTS = (57, 29, 29, 29, 26, 26)
 
 
 @lru_cache(maxsize=250)
@@ -63,7 +63,7 @@ class TrackLabels(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor('#202b3a'))
         painter.setPen(QColor('#dbe5f3'))
-        for text, y in (('VIDEO', 53), ('ORIGINAL', 101), ('NARRATION', 124), ('MUSIC', 159)):
+        for text, y in (('VIDEO', 53), ('ORIGINAL', 101), ('NARRATION', 124), ('MUSIC', 159), ('BRANDING', 188), ('FILM INFO', 214)):
             painter.drawText(10, y, text)
         if self.studio.voice is None:
             painter.setPen(QColor('#a9b8cd'))
@@ -80,6 +80,7 @@ class Timeline(QWidget):
         super().__init__()
         self.studio = studio
         self.total = 0
+        self.branding = (0, 0)
         self.frame = None
         self.starts = []
         self.regions = []
@@ -94,7 +95,7 @@ class Timeline(QWidget):
         self.setAccessibleName('Montage timeline')
 
     def set_clips(self, clips):
-        self.total = sum(clip.frames for clip in clips)
+        self.total = sum(clip.frames for clip in clips) + self.branding[1]
         self.starts = [entry.position for entry in self.studio.entries]
         self.set_frame(None)
         self.update_width()
@@ -131,27 +132,42 @@ class Timeline(QWidget):
                 self.regions[0].append((cursor, cursor + clip.frames,
                                         max(0, clip.start / fps + studio.analysis.offset), False))
             cursor += clip.frames
+        start_brand, brand_frames = self.branding
+        def position(frame):
+            return frame + (brand_frames if frame >= start_brand else 0)
+
+        self.regions[0] = [(position(a), position(a) + b - a, source, repeat)
+                           for a, b, source, repeat in self.regions[0]]
         narrated = 0
         for original, start, end in audio_spans(studio.clips):
+            if studio.music and (not original or not studio.cinema_settings.get("extended")):
+                self.regions[2].append((position(start), position(start) + end - start, start / fps, True))
             if not original:
                 available = round(studio.waves['voice'].duration * fps) - narrated
                 if available > 0:
-                    self.regions[1].append((start, min(end, start + available), narrated / fps, False))
+                    self.regions[1].append((position(start), position(start) + min(end - start, available), narrated / fps, False))
                 narrated += end - start
-        if studio.music and self.total:
-            ending = studio.clips[-1]
-            end = self.total - (ending.frames if ending.movie_audio and ending.role == "Ending" else 0)
-            self.regions[2].append((0, end, 0, True))
         self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.fillRect(event.rect(), QColor('#111720'))
-        for y, height in zip((25, 82, 111, 140), TRACK_HEIGHTS):
+        for y, height in zip((25, 82, 111, 140, 169, 195), TRACK_HEIGHTS):
             painter.fillRect(0, y, self.width(), height - 1, QColor('#192331'))
         if self.total:
             self.paint_ruler(painter, event.rect())
             self.paint_clips(painter, event.rect())
+            from .production import card_timing
+            studio = self.studio
+            card = card_timing(studio.clips, studio.movie.fps, studio.branding, studio.film_card, bool(studio.voice))
+            for (first, length), y, color, name in ((self.branding, 172, "#54867c", "Branding intro"),
+                                                      (card, 198, "#82714b", "Film information")):
+                if length:
+                    x = self.x_at(first)
+                    box = QRectF(x, y, max(2, self.x_at(first + length) - x), 19)
+                    painter.fillRect(box, QColor(color))
+                    painter.setPen(QColor("#ffffff"))
+                    painter.drawText(box.adjusted(3, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, name)
             for index, key in enumerate(('original', 'voice', 'music')):
                 if self.regions:
                     self.paint_waveforms(painter, event.rect(), self.regions[index],
@@ -234,6 +250,10 @@ class Timeline(QWidget):
         if self.total and event.button() == Qt.MouseButton.LeftButton and event.position().x() >= LABEL_WIDTH:
             self.press = event.position()
             if 25 <= event.position().y() < 82:
+                start, count = self.branding
+                if count and start <= self.frame_at(event.position().x()) < start + count:
+                    self.seek.emit(self.frame_at(event.position().x()) / self.total)
+                    return
                 self.drag_row = self.row_at(event.position().x())
                 self.selected.emit(self.drag_row)
             else:
@@ -261,6 +281,11 @@ class Timeline(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event):
+        if self.total and 169 <= event.position().y() < 195:
+            start, count = self.branding
+            if count and start <= self.frame_at(event.position().x()) < start + count:
+                self.studio.perform(self.studio.preview_branding)
+                return
         if self.total and 25 <= event.position().y() < 82 and event.position().x() >= LABEL_WIDTH:
             self.selected.emit(self.row_at(event.position().x()))
             self.preview.emit()

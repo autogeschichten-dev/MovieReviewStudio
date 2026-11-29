@@ -87,6 +87,7 @@ class AllocationScaleTests(TestCase):
                 for c in analysis.candidates[:628]}
             self.assertEqual(len(planning.registry(analysis.candidates, observations, movie, analysis.frames)), 628)
             studio = Studio(root)
+            studio.cinema_settings = {"opening": 10, "count": 3, "length": 12, "ending": 10}
             self.addCleanup(studio.close)
             studio.apply_movie((movie, identity(source)))
             studio.analysis = analysis
