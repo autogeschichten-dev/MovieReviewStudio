@@ -40,16 +40,6 @@ jobs:
           python-version: '3.12'
           architecture: x64
 
-      - name: Smoke test the dependency-installing Windows launcher
-        if: startsWith(env.RELEASE_TAG, 'stage2-') || startsWith(env.RELEASE_TAG, 'stage3-')
-        timeout-minutes: 10
-        run: |
-          $marker = Join-Path $env:RUNNER_TEMP 'source launch ready.txt'
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/launch-windows.ps1 -SmokeMarker $marker
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path $marker)) {
-            throw 'The source launcher failed to install dependencies and open the editor.'
-          }
-
       - uses: msys2/setup-msys2@v2
         if: env.REUSE_WINDOWS_MEDIA == 'false'
         with:
@@ -132,10 +122,8 @@ jobs:
               Add-Content $env:GITHUB_STEP_SUMMARY '~~~'
               $failure = (Get-Content $log | Select-String '^(FAIL|ERROR): ' | Select-Object -First 1).Line
               if ($failure) { Write-Host "::error::$failure" }
-              foreach ($detail in (Get-Content $log -Tail 30 | Select-String 'Error:|Exception:|Permission denied|Invalid argument|not found')) {
-                $message = $detail.Line.Replace('%', '%25')
-                Write-Host "::error::$message"
-              }
+              $details = ((Get-Content $log -Tail 45) -join "%0A")
+              Write-Host "::error title=Windows test traceback::$details"
               exit $result
             }
           }
@@ -143,6 +131,16 @@ jobs:
             Invoke-RegressionTests 'test_production.py'
           }
           Invoke-RegressionTests 'test*.py'
+
+      - name: Smoke test the dependency-installing Windows launcher
+        if: startsWith(env.RELEASE_TAG, 'stage2-') || startsWith(env.RELEASE_TAG, 'stage3-')
+        timeout-minutes: 10
+        run: |
+          $marker = Join-Path $env:RUNNER_TEMP 'source launch ready.txt'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/launch-windows.ps1 -SmokeMarker $marker
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $marker)) {
+            throw 'The source launcher failed to install dependencies and open the editor.'
+          }
 
       - name: Build and zip the portable application
         run: |
