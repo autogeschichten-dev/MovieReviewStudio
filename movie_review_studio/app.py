@@ -1083,7 +1083,8 @@ class Studio(QMainWindow):
                 self.statusBar().showMessage(f"Analysis cached · {count} scenes · {failed} skipped/failed · dialogue: {transcript_source}")
                 return
             self.record_edit()
-            self.cinema_settings = dict(self.cinema_settings, native_audio=True, omit_auto_audio=not include_highlights)
+            self.cinema_settings = dict(self.cinema_settings, native_audio=True, omit_auto_audio=not include_highlights,
+                                        production_timeline=bool(self.cinema_settings.get("production")))
             self.drop_generated_voice()
             self.highlights = []
             self.analysis, self.waves["original"], self.clips, self.script, failed, dialogue_status = result
@@ -1563,6 +1564,7 @@ class Studio(QMainWindow):
     def apply_movie(self, result):
         self.movie, self.source_key = result
         self.movie_range = None
+        self.cinema_settings.pop("production_timeline", None)
         self.project_path = None
         self.recovery_panel.hide()
         self.evidence_status.hide()
@@ -1736,7 +1738,8 @@ class Studio(QMainWindow):
             omissions = []
             source_clips = clips
             native = not any(clip.highlight for clip in clips)
-            production_mode = self.cinema_settings.get("production", False) and native
+            production_mode = bool(self.cinema_settings.get("production_timeline")
+                                   and native and movie.has_audio)
             try:
                 notices = []
                 if (native and not self.cinema_settings.get("native_audio") and not has_picture_gap(clips)
@@ -2032,7 +2035,8 @@ class Studio(QMainWindow):
             self.drop_generated_voice()
             self.analysis, self.waves["original"], self.clips = result
             self.highlights = []
-            self.cinema_settings = dict(self.cinema_settings, native_audio=True)
+            self.cinema_settings = dict(self.cinema_settings, native_audio=True,
+                                        production_timeline=bool(self.cinema_settings.get("production")))
             self.source_playback = False
             self.invalidate_preview()
             self.refresh()
@@ -3087,7 +3091,7 @@ class Studio(QMainWindow):
         self.require_movie(True)
         self.check(self.clips, final=True)
         self.check_managed_narration(final=True)
-        if self.cinema_settings.get("production") and self.movie.has_audio:
+        if self.cinema_settings.get("production_timeline") and self.movie.has_audio:
             adaptive.validate_editorial_audio(self.clips, self.movie.fps, self.cinema_settings)
         missing = adaptive.audio_structure(self.cinema_settings, self.clips)
         if missing and missing != self.cinema_settings.get("accepted_omissions"):
