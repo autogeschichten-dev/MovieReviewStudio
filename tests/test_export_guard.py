@@ -1,8 +1,10 @@
 """Decoded-output regressions for the final footage and overlay guards."""
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
+import os
 import shutil
 
 from movie_review_studio import analysis, footage, production, render
@@ -38,6 +40,39 @@ class ExportGuardTests(TestCase):
             self.assertEqual(report["decoded_black_intervals"], [])
             self.assertEqual(frame_clock(inspect(out))[0], 20)
             self.assertTrue(footage.decoded_black(source, movie.fps, count))
+
+    def test_overlay_keeps_clock_across_branding_colour_change(self):
+        from PySide6.QtWidgets import QApplication
+        from movie_review_studio.overlay_verify import graphic_for, verify_composited
+        from movie_review_studio.render_clock import RenderClock, verify_output
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, color, matrix in (("movie", "red", "bt709"), ("brand", "blue", "smpte170m")):
+                ffmpeg("-f", "lavfi", "-i", f"color={color}:s=160x90:r=5:d=2",
+                       "-c:v", "libx264", "-bf", "0", "-colorspace", matrix,
+                       "-video_track_timescale", "5", str(root / f"{name}.mp4"))
+            concat = root / "timeline.ffconcat"
+            concat.write_text("file 'movie.mp4'\nfile 'brand.mp4'\nfile 'movie.mp4'\n", encoding="ascii")
+            source = root / "assembly.mp4"
+            clock = RenderClock(Fraction(5), 30)
+            ffmpeg("-f", "concat", "-safe", "1", "-i", str(concat), "-f", "lavfi",
+                   "-i", "anullsrc=r=48000:cl=stereo:d=6", "-map", "0:v", "-map", "1:a",
+                   "-c:v", "copy", "-bsf:v", clock.packet_clock, "-c:a", "aac",
+                   "-movie_timescale", "48000", "-video_track_timescale", "5", str(source))
+            movie = inspect(source)
+            card = dict(production.CARD_DEFAULTS, enabled=True, title="A Film", duration=2)
+            dims = (160, 90)
+            graphic = graphic_for(movie, card, dims)
+            destination = root / "overlay.mp4"
+            with patch.object(render, "dimensions", return_value=dims):
+                render.apply_film_card(movie, source, card, 13, 10, False, root, destination, graphic=graphic)
+            report = {}
+            verify_output(destination, clock, report)
+            self.assertEqual(report["actual_video_frames"], 30)
+            self.assertGreater(verify_composited(source, destination, dims, movie.fps, 13, 10, graphic)["matched_pixels"], 100)
 
     def test_enabled_overlay_cannot_silently_omit_its_schedule(self):
         with TemporaryDirectory() as folder:

@@ -259,12 +259,14 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output, 
                     hold = image
             stream.write(image.constBits())
     clock = f"{movie.fps.denominator}/{movie.fps.numerator}"
-    # Stamp both streams on the same integer frame clock before framesync.
-    filters = (f"[0:v]settb={clock},setpts=N[base];"
+    # The assembly already has an exact frame clock. Keep its timestamps
+    # through cuts that carry different H.264 VUI colour metadata. A filter
+    # graph restart would reset the frame counter and consume the card input.
+    filters = (f"[0:v]settb={clock}[base];"
                f"[1:v:0]settb={clock},setpts=N+{start}[card];"
                f"[base][card]overlay=x={graphic.x}:y={graphic.y}:"
                "eof_action=pass:repeatlast=0[v]")
-    ffmpeg("-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
+    ffmpeg("-reinit_filter", "0", "-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
            "-video_size", f"{graphic.w}x{graphic.h}", "-framerate", str(movie.fps), "-i", str(rgba),
            "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "3", "-preset", "fast", "-crf", "17",
@@ -317,7 +319,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     entries = timeline_entries(clips, movie.fps)
     identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
-                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v2")
+                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v3")
     if managed_voice:
         key_data += ("managed-narration",)
     if fade_ending:
