@@ -246,20 +246,22 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output):
         hold_end = math.floor((span - exit_time) * movie.fps) + 1
     else:
         hold_start, hold_end = 0, frames
-    skip = max(0, hold_end - hold_start - 1)
+    hold = None
     with rgba.open("wb") as stream:
         for index in range(frames):
-            if hold_start < index < hold_end:
-                continue
             if stop is not None and stop.is_set():
                 raise Cancelled()
-            image = graphic.frame(float(index / movie.fps), span).convertToFormat(QImage.Format.Format_RGBA8888)
+            if hold_start <= index < hold_end and hold is not None:
+                image = hold
+            else:
+                image = graphic.frame(float(index / movie.fps), span).convertToFormat(QImage.Format.Format_RGBA8888)
+                if hold_start <= index < hold_end:
+                    hold = image
             stream.write(image.constBits())
     clock = f"{movie.fps.denominator}/{movie.fps.numerator}"
-    repeat = f"loop=loop={skip}:size=1:start={hold_start}," if skip else ""
     # Stamp both streams on the same integer frame clock before framesync.
     filters = (f"[0:v]settb={clock},setpts=N[base];"
-               f"[1:v:0]{repeat}settb={clock},setpts=N+{start}[card];"
+               f"[1:v:0]settb={clock},setpts=N+{start}[card];"
                f"[base][card]overlay=x={graphic.x}:y={graphic.y}:"
                "eof_action=pass:repeatlast=0[v]")
     ffmpeg("-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
@@ -298,7 +300,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     entries = timeline_entries(clips, movie.fps)
     identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
-                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v1")
+                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v2")
     if managed_voice:
         key_data += ("managed-narration",)
     if fade_ending:
