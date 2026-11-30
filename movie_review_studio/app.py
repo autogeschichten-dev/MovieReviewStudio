@@ -114,12 +114,14 @@ class Studio(QMainWindow):
         super().__init__()
         self.cache = cache
         self.project_path = None
+        self.export_diagnostics = None
+        self.movie_range = None
         self.scrub_graphic = None
         font_families()
         self.movie = self.analysis = self.source_key = None
         self.voice = self.music = None
         self.duration_mode = "auto"
-        self.cinema_settings = {"opening": 20, "count": 3, "length": 15, "ending": 15, "extended": True}
+        self.cinema_settings = {"opening": 15, "count": 3, "length": 15, "ending": 15, "extended": True, "production": True}
         try:
             self.branding = json.loads(ai_settings().value("production/branding", "{}", str))
         except ValueError:
@@ -300,6 +302,7 @@ class Studio(QMainWindow):
         brand.addWidget(self.button("Preview", self.preview_branding))
         brand.addWidget(self.brand_label, 1)
         form.addRow("Branding intro", brand)
+        form.addRow(self.button("Limit automatic source range…", self.configure_movie_range))
         form.addRow("Film information", self.button("Edit metadata and graphic…", self.configure_film_card))
         self.analyze_button = self.button("Fast Montage", self.generate)
         self.analyze_button.setObjectName("primary")
@@ -319,6 +322,54 @@ class Studio(QMainWindow):
         form.addRow("Analysis", self.analysis_label)
         form.addRow(self.button("Open saved project…", self.open_project))
         return self.panel(form)
+
+    @staticmethod
+    def limit_analysis(scan, movie, window):
+        if not window:
+            return scan
+        first, end = (math.ceil(window[0] * movie.fps), int(window[1] * movie.fps))
+        excluded = tuple({"start": c.start, "end": c.end, "classification": "OUTSIDE_SOURCE_RANGE",
+                          "reason": "Outside the chosen movie range"} for c in scan.candidates
+                         if c.start < first or c.end > end)
+        return replace(scan, candidates=[c for c in scan.candidates if c.start >= first and c.end <= end],
+                       rejected=(*scan.rejected, *excluded))
+
+    def movie_analysis(self, progress):
+        return self.analysis or self.limit_analysis(analyze(self.movie, self.cache, progress),
+                                                   self.movie, self.movie_range)
+
+    def configure_movie_range(self):
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        self.require_movie()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Automatic source range")
+        form = QFormLayout(dialog)
+        first, end = self.movie_range or (0, self.movie.duration)
+        start_field, end_field = QLineEdit(clock(first)), QLineEdit(clock(end))
+        form.addRow("Start", start_field)
+        form.addRow("End", end_field)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel |
+                                   QDialogButtonBox.StandardButton.Reset)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        def reset():
+            start_field.setText(clock(0))
+            end_field.setText(clock(self.movie.duration))
+        buttons.button(QDialogButtonBox.StandardButton.Reset).clicked.connect(reset)
+        form.addRow(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            first, end = parse_time(start_field.text()), parse_time(end_field.text())
+            if not 0 <= first < end <= self.movie.duration + .001:
+                raise ValueError("Choose a start and end inside the movie.")
+            window = (first, end) if first > 0 or end < self.movie.duration - .001 else None
+            if self.analysis:
+                def apply(scan):
+                    self.movie_range, self.analysis = window, scan
+                    self.refresh()
+                self.background("Updating eligible source footage…",
+                    lambda progress: self.limit_analysis(analyze(self.movie, self.cache, progress), self.movie, window), apply)
+            else:
+                self.movie_range = window
 
     def configure_branding(self):
         from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
@@ -500,6 +551,9 @@ class Studio(QMainWindow):
                 self.statusBar().showMessage("Film information overlay settings saved.")
             else:
                 self.statusBar().showMessage("Film information overlay settings applied.")
+
+    def branding_frames(self, clips):
+        return production.branding_timing(clips, self.movie.fps, self.branding)
 
     def film_narration_offset(self):
         if self.movie and self.voice_sync_valid() and self.voice_sync["schedule"]:
@@ -915,7 +969,7 @@ class Studio(QMainWindow):
             if action != "analyze" and any(clip.locked for clip in self.clips):
                 raise ValueError("Unlock the protected clips before regenerating the whole review.")
             progress("Scene detection · checking movie analysis")
-            analysis = self.analysis or analyze(self.movie, self.cache, progress)
+            analysis = self.movie_analysis(progress)
             try:
                 _, models = local_ai.discover()
             except RuntimeError:
@@ -957,6 +1011,9 @@ class Studio(QMainWindow):
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
             if adapt and include_highlights and self.movie.has_audio:
                 goal += self.native_reserve() if self.cinema_settings.get("extended") else 25
+            elif not adapt and self.cinema_settings.get("production"):
+                _, brand_frames = self.branding_frames(analysis.candidates[:1])
+                goal -= brand_frames / self.movie.fps
             local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
             if local_planner and vision is not None:
                 try:
@@ -1000,6 +1057,10 @@ class Studio(QMainWindow):
             except Exception:
                 from .planning import record_exception
                 record_exception(report_path, "AI review")
+                if getattr(analysis, "rejected", ()):
+                    from .planning import record
+                    record(report_path, stage="clean footage exclusions", excluded=analysis.rejection_summary(),
+                           intervals=analysis.rejected)
                 if local_planner:
                     try:
                         local_ai.release_model(provider.model)
@@ -1353,6 +1414,7 @@ class Studio(QMainWindow):
         self.source_gap.valueChanged.connect(lambda _: self.refresh() if hasattr(self, "timeline") else None)
         layout.addWidget(self.button("Save timeline validation report…", self.save_timeline_report))
         layout.addWidget(self.button("Open previous audio allocation report…", self.open_audio_allocation))
+        layout.addWidget(self.button("Open export diagnostics…", self.open_export_diagnostics))
         self.export_button = self.button("Validate and export MP4…", self.export)
         self.export_button.setObjectName("primary")
         layout.addWidget(self.export_button)
@@ -1500,6 +1562,7 @@ class Studio(QMainWindow):
 
     def apply_movie(self, result):
         self.movie, self.source_key = result
+        self.movie_range = None
         self.project_path = None
         self.recovery_panel.hide()
         self.evidence_status.hide()
@@ -1673,24 +1736,33 @@ class Studio(QMainWindow):
             omissions = []
             source_clips = clips
             native = not any(clip.highlight for clip in clips)
+            production_mode = self.cinema_settings.get("production", False) and native
             try:
                 notices = []
                 if (native and not self.cinema_settings.get("native_audio") and not has_picture_gap(clips)
                         and not any(clip.movie_audio for clip in clips)):
                     source_clips = adaptive.native_audio(clips, self.cinema_settings, movie.has_audio, movie.fps, gap)
                 cues = []
-                if script or adapt and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips):
+                if script or (adapt or production_mode) and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips):
                     try:
                         cues = narration.transcript(recording, parts, captions, self.cache, progress,
-                                                    supplied_only=adapt and native)
+                                                    supplied_only=(adapt or production_mode) and native)
                     except (OSError, RuntimeError, ValueError):
-                        if not adapt:
+                        if not adapt and not production_mode:
                             raise
                         notices.append("Narration timing cues were unavailable. Using imported narration boundaries where available.")
-                if adapt:
+                if adapt or production_mode:
                     picture, sections, schedule, length, aligned = adaptive.fit_recording(
                         recording, source_clips, movie, analysis, self.cache, gap, progress, script=script, cues=cues,
-                        notices=notices, omissions=omissions)
+                        notices=notices, omissions=omissions, production=production_mode)
+                    if not adapt:
+                        _, brand_frames = self.branding_frames(picture)
+                        needed = sum(clip.frames for clip in picture) + brand_frames
+                        requested = round(self.target.value() * movie.fps)
+                        if abs(needed - requested) > int(5 * movie.fps):
+                            raise ValueError(f"The narration and required sections need {clock(needed / movie.fps)}. "
+                                             f"The fixed target is {clock(requested / movie.fps)}. "
+                                             "Choose a compatible target or Adaptive to Narration.")
                 else:
                     picture, sections, schedule, length, aligned = narration.synchronize(
                         recording, source_clips, script, cues, movie, analysis, gap, fit, progress)
@@ -1790,7 +1862,7 @@ class Studio(QMainWindow):
     def analyze_source(self):
         self.require_movie()
         def load(progress):
-            return analyze(self.movie, self.cache, progress), self.read_movie_evidence(progress)
+            return self.movie_analysis(progress), self.read_movie_evidence(progress)
 
         self.background("Analyzing movie…", load, self.set_analysis)
 
@@ -1907,7 +1979,8 @@ class Studio(QMainWindow):
 
     def native_reserve(self):
         config = self.cinema_settings
-        return (sum(config[role.lower()] for role in ("Opening", "Ending") if not config.get(f"disable_{role}"))
+        return (sum((15 if role == "Opening" and config.get("production") else config[role.lower()])
+                    for role in ("Opening", "Ending") if not config.get(f"disable_{role}"))
                 + sum(config.get(f"length_{i}", config["length"]) for i in range(1, config["count"] + 1)))
 
     def generate(self):
@@ -1927,19 +2000,24 @@ class Studio(QMainWindow):
         self.tabs.setCurrentIndex(1)
 
         def build(progress):
-            analysis = self.analysis or analyze(self.movie, self.cache, progress)
+            analysis = self.movie_analysis(progress)
             evidence = self.read_movie_evidence(progress)
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
-            # Leave spare ordinary footage for fitting the complete narration after
-            # five short clips switch audio mode.
+            if not adapt and self.cinema_settings.get("production"):
+                _, brand_frames = self.branding_frames(analysis.candidates[:1])
+                goal -= brand_frames / self.movie.fps
+            # Budget native audio before filling narrated picture.
             reserve = 0
             if adapt and self.movie.has_audio and not self.cinema_settings.get("omit_auto_audio"):
                 reserve = self.native_reserve() if self.cinema_settings.get("extended") else 25
             try:
                 clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
                                  goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt)
-            except ValueError:
-                if not reserve:
+            except ValueError as error:
+                if not reserve or self.cinema_settings.get("production"):
+                    reasons = analysis.rejection_summary() if getattr(analysis, "rejected", ()) else ""
+                    if reasons:
+                        raise ValueError(f"{error} Excluded source ranges: {reasons}.") from error
                     raise
                 clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
                                  goal, evidence, progress, min_gap=min_gap, adaptive=adapt)
@@ -2715,7 +2793,7 @@ class Studio(QMainWindow):
             self.brand_label.setText("Optional")
         duration_text = (f"{mode} · Narration {clock(recording)} · Opening {clock(opening)} · "
                          f"Highlights {count} / {clock(middle)} · Ending {clock(ending)} · Branding {clock(brand_duration)} · "
-                         f"{'Calculated final ' + clock(total + brand_duration) if adapt else 'Target ' + clock(self.target.value())}")
+                         f"{'Calculated final ' + clock((sum(c.frames for c in self.clips) + brand_frames) / movie.fps if movie and self.voice_sync_valid() else total + brand_duration) if adapt else 'Target ' + clock(self.target.value())}")
         self.duration_details.setText(duration_text)
         self.import_duration_details.setText(duration_text)
         part_count = sum(part is not None for part in self.voice_parts)
@@ -2787,7 +2865,7 @@ class Studio(QMainWindow):
         self.check_output_path(destination)
         linked = director.placements(self.script, self.clips, self.movie.fps)
         atomic_json(destination, {
-            "version": 5, "branding": self.branding, "film_card": self.film_card, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
+            "version": 5, "movie_range": self.movie_range, "branding": self.branding, "film_card": self.film_card, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
             "minimum_source_gap_seconds": self.source_gap.value(), "director": {"sections": [dict(s.json_row(), placements=linked[s.id]) for s in self.script],
                                         "approved": self.script_approved, "mode": self.director_mode,
                                         "language": self.director_language, "generated_voice": str(self.generated_voice) if self.generated_voice else None},
@@ -2898,12 +2976,14 @@ class Studio(QMainWindow):
                 waves["original"] = audio_evidence(movie.path, self.cache, progress, movie=True, subtitle_source=movie.original_path) if movie.has_audio else AudioEvidence()
             except (OSError, ValueError, RuntimeError):
                 waves["original"] = AudioEvidence()
+            analysis = self.limit_analysis(analysis, movie, payload.get("movie_range"))
             return payload, movie, analysis, highlights, clips, tracks, waves, manager, parts, recording
 
         def apply(result):
             (payload, self.movie, self.analysis, self.highlights, self.clips, tracks, self.waves,
              manager, parts, self.voice_recording) = result
             self.project_path = Path(path)
+            self.movie_range = payload.get("movie_range")
             self.branding = payload.get("branding", {})
             self.film_card = dict(production.CARD_DEFAULTS, **payload.get("film_card", {}))
             self.duration_mode = payload.get("duration_mode", "auto")
@@ -2975,7 +3055,15 @@ class Studio(QMainWindow):
         start, length = self.film_overlay_timing()
         if length:
             report["film_information"] = {"start_frame": start, "frames": length}
+        if getattr(self.analysis, "rejected", ()):
+            report["rejected_source_ranges"] = self.analysis.rejected
         return report
+
+    def open_export_diagnostics(self):
+        path = self.export_diagnostics
+        if not path or not path.is_file():
+            raise ValueError("Export a review to create its diagnostics report.")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def save_timeline_report(self):
         self.require_movie(True)
@@ -2999,6 +3087,8 @@ class Studio(QMainWindow):
         self.require_movie(True)
         self.check(self.clips, final=True)
         self.check_managed_narration(final=True)
+        if self.cinema_settings.get("production") and self.movie.has_audio:
+            adaptive.validate_editorial_audio(self.clips, self.movie.fps, self.cinema_settings)
         missing = adaptive.audio_structure(self.cinema_settings, self.clips)
         if missing and missing != self.cinema_settings.get("accepted_omissions"):
             details = ", ".join(f"{role} {present}/{wanted}" for role, (wanted, present) in missing.items())
@@ -3015,14 +3105,25 @@ class Studio(QMainWindow):
         report = self.validation_report()
         min_gap = report["minimum_source_gap_seconds"]
         self.player.stop()
+        self.export_diagnostics = destination.with_suffix(".export-diagnostics.json")
+        self.check_output_path(self.export_diagnostics)
 
         def work(progress):
-            output = render(self.movie, self.analysis, self.clips, self.voice, self.music, self.cache, progress,
+            details = {"stage": "Validating timeline", "output": str(destination)}
+            try:
+                output = render(self.movie, self.analysis, self.clips, self.voice, self.music, self.cache, progress,
                             destination=destination, mix=self.mix, min_gap=min_gap,
                             managed_voice=self.voice_sync_valid(), fitted_duration=self.fitted_narration(),
                             fade_ending=self.cinema_settings.get("fade", False), narration_samples=self.adaptive_samples(),
                             branding=self.branding, card=self.film_card, narration_offset=self.film_narration_offset(),
-                            isolated_native=self.cinema_settings.get("extended", False))
+                            isolated_native=self.cinema_settings.get("extended", False), diagnostics=details)
+            except (OSError, RuntimeError, ValueError) as error:
+                details.update(passed=False, error=str(error), ffmpeg_details=getattr(error, "media_details", ""))
+                atomic_json(self.export_diagnostics, details)
+                raise ValueError(f"{error}\n\nStage: {details['stage']}\nReport: {self.export_diagnostics}") from error
+            details["passed"] = True
+            atomic_json(self.export_diagnostics, details)
+            report["encoded_output"] = details
             atomic_json(report_path, report)
             return output
 

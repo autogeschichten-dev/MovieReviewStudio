@@ -15,7 +15,7 @@ FIELDS = {
     "title": "Film title", "original_title": "Original film title", "year": "Release year",
     "genre": "Genre", "director": "Director", "country": "Country", "rating": "IMDb rating",
 }
-CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 10, "entrance": 1.8, "exit": 1.2,
+CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 10, "entrance": 1.0, "exit": 0.9,
                  "position": "Lower left", "scale": 100, "opacity": 82, "animated": True}
 
 

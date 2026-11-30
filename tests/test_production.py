@@ -125,6 +125,7 @@ class ProductionExportTests(TestCase):
             for part in parts:
                 ffmpeg("-f", "lavfi", "-i", f"sine=f=1100:r={RATE}:d=25", str(part))
             studio = Studio(root)
+            studio.cinema_settings = {"opening": 20, "count": 3, "length": 15, "ending": 15, "extended": True}
             self.addCleanup(studio.close)
             studio.voice_trim = False
             studio.voice_pause = 0

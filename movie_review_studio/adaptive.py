@@ -105,6 +105,8 @@ def replace_audio_picture(movie, analysis, cache, edits, index, fragment, min_ga
 
 def production_audio(clips, settings, fps):
     """Choose whole independent clips from the ends and three interior regions."""
+    if settings.get("production"):
+        return editorial_audio(clips, settings, fps)
     result = list(clips)
     roles = {}
 
@@ -131,6 +133,64 @@ def production_audio(clips, settings, fps):
     for index, role in roles.items():
         result[index] = replace(clips[index], original=True, role=role)
     return result
+
+
+def editorial_audio(clips, settings, fps):
+    """Reserve independent native-audio cut windows in the chronological edit."""
+    opening = 0 if settings.get("disable_Opening") else 3
+    ending = 0 if settings.get("disable_Ending") else 2 if settings["ending"] < 12 else 3
+    if len(clips) < opening + ending + 3 * settings["count"] + 1:
+        raise ValueError("Too few eligible movie fragments to reserve the opening, highlights, and ending.")
+    roles = {}
+    if opening:
+        roles.update((index, "Opening") for index in range(opening))
+    if ending:
+        roles.update((index, "Ending") for index in range(len(clips) - ending, len(clips)))
+    body = range(opening, len(clips) - ending)
+    count = settings["count"]
+    for slot in range(count):
+        region = body[slot * len(body) // count:(slot + 1) * len(body) // count]
+        goal = settings.get(f"length_{slot + 1}", settings["length"]) * fps
+        windows = [region[start:start + size] for size in (2, 3) for start in range(len(region) - size + 1)]
+        eligible = [(window, sum(clips[i].frames for i in window)) for window in windows
+                    if all(not (clips[i].gap or clips[i].production_card or clips[i].locked) for i in window)]
+        if not eligible:
+            raise ValueError(f"Not enough clean movie fragments in highlight region {slot + 1}.")
+        window, length = min(eligible, key=lambda item: (abs(item[1] - goal),
+                             abs((item[0].start + item[0].stop) - (region.start + region.stop))))
+        if length < 9.5 * fps:
+            raise ValueError(f"Clean footage in highlight region {slot + 1} provides only {float(length/fps):.3f} s in three fragments.")
+        roles.update((i, f"Highlight {slot + 1}") for i in window)
+    if any(clips[i].production_card or clips[i].gap for i in roles):
+        raise ValueError("The native-audio reservation contains rejected footage.")
+    for label in ("Opening", "Ending"):
+        group = [clips[i] for i, name in roles.items() if name == label]
+        if group and sum(c.frames for c in group) < 9.5 * fps:
+            raise ValueError(f"The {label.lower()} has too little clean source picture across its three fragments.")
+    return [replace(clip, original=True, role=roles[i]) if i in roles else clip for i, clip in enumerate(clips)]
+
+
+def validate_editorial_audio(clips, fps, settings):
+    if settings.get("omit_auto_audio"):
+        return
+    roles = ["Opening", *(f"Highlight {i}" for i in range(1, settings["count"] + 1)), "Ending"]
+    previous = -1
+    for role in roles:
+        if settings.get(f"disable_{role}"):
+            continue
+        indices = [i for i, c in enumerate(clips) if c.movie_audio and c.role == role and not c.highlight]
+        first, last = (indices[0], indices[-1]) if indices else (-1, -1)
+        seconds = sum(clips[i].frames for i in indices) / fps
+        minimum = 3 if role == "Opening" else 2
+        if (not minimum <= len(indices) <= 3 or first <= previous or
+                indices != list(range(first, last + 1)) or
+                (role == "Opening" and first != 0) or (role == "Ending" and last != len(clips) - 1) or
+                not 9.5 <= seconds <= 15):
+            raise ValueError(f"The {role.lower()} needs {minimum}–3 independent native-audio fragments in its own "
+                             "section. Restore the section or generate and synchronize again.")
+        if role.startswith("Highlight") and previous >= 0 and first == previous + 1:
+            raise ValueError(f"{role} needs its own narration boundary.")
+        previous = last
 
 
 def native_audio(clips, settings, has_audio, fps, min_gap=5):
@@ -669,7 +729,7 @@ def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap):
     return max((body, rebuilt), key=lambda clips: sum(clip.frames for clip in clips))
 
 
-def part_breaks(recording, count, fps, cues):
+def part_breaks(recording, count, fps, cues, *, distributed=False):
     """Use actual file joins, adding supplied sentence marks where needed."""
     points = []
     previous_end = 0
@@ -685,13 +745,28 @@ def part_breaks(recording, count, fps, cues):
         supplied = sorted(point for point in set(sentences) - set(points) if 0 < point < recording.frames)
         points.extend(supplied[:count - len(points)])
     points = sorted(set(point for point in points if 0 < point < recording.frames))
+    if distributed:
+        separation = recording.frames // (count * 4)
+        points = [point for point in points if separation <= point <= recording.frames - separation]
+        if len(points) < count:
+            quiet = [(start + end) // 2 for start, end in quiet_ranges(recording)]
+            for slot in range(1, count + 1):
+                target = recording.frames * slot // (count + 1)
+                choices = [point for point in quiet if separation <= point <= recording.frames - separation
+                           and all(abs(point - old) >= separation for old in points)]
+                if choices and len(points) < count:
+                    points.append(min(choices, key=lambda point: abs(point - target)))
+        if len(points) < count:
+            raise ValueError(f"Found {len(points)} usable narration joins for {count} highlights. "
+                             "Add a part boundary or a short pause so no spoken content is cut.")
+        return [(point, 1) for point in sorted(points)[:count]]
     if not points:
         return []
     slots = Counter(points[(2 * i + 1) * len(points) // (2 * count)] for i in range(count))
     return sorted(slots.items())
 
 
-def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks, sections=()):
+def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks, sections=(), *, production=False):
     """Fit narrated blocks to file joins, then use the next valid montage clips as native audio."""
     fps = movie.fps
     opening = [clip for clip in clips if clip.movie_audio and clip.role == "Opening"]
@@ -725,12 +800,17 @@ def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress
                     for role, target in targets:
                         frames_used = 0
                         while end < len(body) and not (body[end].locked or body[end].role):
-                            if frames_used + body[end].frames > target:
+                            size = end - index if production else 0
+                            if (production and (size >= 3 or size >= 2 and frames_used >= 9.5 * fps
+                                                and frames_used + body[end].frames > target)
+                                    or frames_used + body[end].frames > (15 * fps if production else target)):
                                 break
                             marked.append(replace(body[end], original=True, role=role))
                             frames_used += body[end].frames
                             end += 1
-                        if frames_used < max(1, target - int(5 * fps) + 1):
+                        if (production and (frames_used < 9.5 * fps or len([c for c in marked if c.role == role]) < 2)
+                                or not production and frames_used < max(1, target - int(5 * fps) + 1)):
+                            marked = [c for c in marked if c.role != role]
                             break
                     if len({c.role for c in marked}) != count:
                         continue
@@ -777,7 +857,7 @@ def fitted_evidence(script, result):
     )) for section in script]
 
 
-def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=()):
+def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=(), production=False):
     """Fit picture first, then insert original audio only at verified narration pauses."""
     from .narration import section_blocks
 
@@ -793,10 +873,10 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
         for clip in active:
             if clip.role != "Highlight":
                 targets[clip.role] += clip.frames
-        breaks = part_breaks(recording, len(targets) or len(active), fps, cues)
+        breaks = part_breaks(recording, len(targets) or len(active), fps, cues, distributed=production)
         if breaks:
             return fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks,
-                                    tuple(targets.items()))
+                                    tuple(targets.items()), production=production)
     quiet = voiced_cues(quiet_ranges(recording), cues)
     clips = [*clips, *restored]
     opening = [c for c in clips if c.movie_audio and c.role == "Opening"]

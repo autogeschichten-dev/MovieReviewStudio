@@ -60,7 +60,9 @@ def invoke(args: list[str], *, binary: bool = False):
     if code:
         message = stderr.decode("utf-8", "replace").strip()
         logging.error("%s failed: %s", args[0], message)
-        raise RuntimeError(message.splitlines()[-1] if message else f"{args[0]} exited with {code}.")
+        error = RuntimeError(message.splitlines()[-1] if message else f"{args[0]} exited with {code}.")
+        error.media_details = message
+        raise error
     return stdout if binary else stdout.decode("utf-8", "replace")
 
 

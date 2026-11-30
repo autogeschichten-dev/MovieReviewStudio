@@ -12,12 +12,14 @@ import cv2
 import numpy as np
 from scenedetect.detectors import ContentDetector
 
+from . import footage
 from .media import Media, ffmpeg, frame_clock, identity, invoke, tool_path, video_seek
 from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlight_cuts, overlaps, validate
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-6"
+VERSION = "analysis-7"
+THUMBNAIL_VERSION = "analysis-6"
 
 
 @dataclass(frozen=True)
@@ -26,10 +28,16 @@ class Analysis:
     offset: float
     candidates: list[Clip]
     shot_starts: tuple[int, ...] = ()
+    rejected: tuple[dict, ...] = ()
+
+    def rejection_summary(self):
+        from collections import Counter
+        kinds = Counter(row["classification"] for row in self.rejected)
+        return ", ".join(f"{count} {kind.lower().replace('_', ' ')}" for kind, count in sorted(kinds.items()))
 
 
 def thumbnail_path(cache: Path, source_key: str, frame: int) -> Path:
-    return cache / f"{VERSION}-{source_key}-thumbs" / f"{frame}.jpg"
+    return cache / f"{THUMBNAIL_VERSION}-{source_key}-thumbs" / f"{frame}.jpg"
 
 
 def save_thumbnail(cache: Path, source_key: str, index: int, frame: np.ndarray):
@@ -100,7 +108,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             progress("Loaded cached shot analysis.")
             return Analysis(payload["frames"], payload["offset"],
                             [clip_from_dict(item) for item in payload["candidates"]],
-                            tuple(payload["shot_starts"]))
+                            tuple(payload["shot_starts"]), tuple(payload["rejected"]))
         except (ValueError, KeyError, TypeError):
             progress("Rebuilding an unreadable analysis cache.")
     progress("Checking source frame timestamps…")
@@ -116,6 +124,9 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
     candidates = []
     fingerprints = []
     metrics = []
+    samples = []
+    rejected = []
+    black_start = None
     previous = None
     first_frame = None
     start = 0
@@ -126,16 +137,25 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
 
     def finish():
         if len(fingerprints) >= minimum and metrics:
-            quality, unusable, credits = np.mean(metrics, axis=0)
-            if unusable < .32 and credits < (.45 if start > .85 * count else .70):
-                gray = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
-                face_count = len(faces.detectMultiScale(gray, 1.18, 4, minSize=(25, 25))) if faces is not None and not faces.empty() else 0
-                card = start < min(count * .06, 90 * media.fps) and credits >= .40 and face_count == 0
-                candidate = make_clip(start, fingerprints, float(quality) + .65 * min(face_count, 2), shot)
-                candidates.append(replace(candidate, production_card=bool(card)))
+            quality, unusable, _ = np.mean(metrics, axis=0)
+            gray = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
+            face_count = len(faces.detectMultiScale(gray, 1.18, 4, minSize=(25, 25))) if faces is not None and not faces.empty() else 0
+            boundary = start < count * .12
+            tail = start >= count * .78
+            likely_card = sum(sample.flat and sample.central_text for sample in samples) * 2 >= len(samples)
+            text = footage.recognize(first_frame) if (boundary or tail) and likely_card and not face_count else ""
+            category, reason = footage.classify(samples, boundary=boundary, tail=tail,
+                                                has_faces=face_count > 0, readable_text=text)
+            if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count:
+                category, reason = "UNCERTAIN", "Insufficient picture detail across the candidate"
+            if category == "CLEAN_MOVIE_SCENE":
+                candidates.append(make_clip(start, fingerprints, float(quality) + .65 * min(face_count, 2), shot))
                 save_thumbnail(cache, key, start, first_frame)
+            else:
+                rejected.append(dict(start=start, end=start + len(fingerprints), classification=category, reason=reason))
         fingerprints.clear()
         metrics.clear()
+        samples.clear()
 
     command = [tool_path("ffmpeg"), "-nostdin", "-v", "error", "-threads", "2", "-i", str(media.path),
                "-map", "0:v:0", "-an", "-sn", "-filter_threads", "2", "-vf", f"scale={WIDTH}:{HEIGHT}",
@@ -151,7 +171,13 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
                     raise RuntimeError("Incomplete frame from the movie decoder.")
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((HEIGHT, WIDTH, 3))
                 cuts = detector.process_frame(index, frame)
-                black = np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) < 18) > .97
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                black = np.mean(gray < 17) > .985 and np.std(gray) < 8
+                if black and black_start is None:
+                    black_start = index
+                elif not black and black_start is not None:
+                    rejected.append(dict(start=black_start, end=index, classification="BLACK_FRAME", reason="No picture detail"))
+                    black_start = None
                 if cuts or len(fingerprints) == limit or black:
                     finish()
                     previous = None
@@ -166,6 +192,8 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
                     if (index - start) % 4 == 0:
                         previous, quality, _, unusable, credits = measure(frame, previous)
                         metrics.append((quality, unusable, credits))
+                    if (index - start) % max(1, round(media.fps / 4)) == 0:
+                        samples.append(footage.observe(frame))
                 index += 1
                 if index % 240 == 0:
                     progress(f"Analyzing movie shots… {min(100, index * 100 // count)}%")
@@ -176,13 +204,15 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             errors.seek(0)
             raise RuntimeError(errors.read().decode("utf-8", "replace").strip() or "Movie decoding failed.")
     finish()
+    if black_start is not None:
+        rejected.append(dict(start=black_start, end=index, classification="BLACK_FRAME", reason="No picture detail"))
     if index != count:
         raise ValueError(f"The decoder returned {index} frames, but the source clock lists {count}.")
     if identity(media.path) != key:
         raise ValueError("The source changed during analysis. Import it again.")
     atomic_json(result_path, {"frames": count, "offset": offset, "candidates": [asdict(c) for c in candidates],
-                              "shot_starts": shot_starts})
-    return Analysis(count, offset, candidates, tuple(shot_starts))
+                              "shot_starts": shot_starts, "rejected": rejected})
+    return Analysis(count, offset, candidates, tuple(shot_starts), tuple(rejected))
 
 
 def observed_face(observation):

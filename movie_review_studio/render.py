@@ -12,10 +12,10 @@ import wave
 from .analysis import Analysis
 from .media import Media, ffmpeg, identity, invoke, seconds, video_seek
 from .model import DEFAULT_SOURCE_GAP, Clip, MAX_CLIP_SECONDS, timeline_entries, validate
-from .model import NARRATION_SAMPLE_RATE, has_picture_gap
+from .model import has_picture_gap
+from .render_clock import RATE, RenderClock, sample_at, verify_output
 
-RATE = NARRATION_SAMPLE_RATE
-VERSION = "render-6"
+VERSION = "render-7"
 
 
 @dataclass(frozen=True)
@@ -66,9 +66,9 @@ def audio_spans(clips: list[Clip]) -> list[tuple[bool, int, int]]:
     return spans
 
 
-def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path | None, folder: Path, mix: Mix | None = None, progress=lambda _: None, *, managed_voice=False, isolated_native=False) -> Path:
+def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path | None, folder: Path, mix: Mix | None = None, progress=lambda _: None, *, managed_voice=False, isolated_native=False, final=False) -> Path:
     def samples(frame):
-        return round(frame * RATE / movie.fps)
+        return sample_at(frame, movie.fps)
 
     # Normalize narration and one cycle of music for sample-accurate seeking.
     inputs = {}
@@ -84,10 +84,12 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
     bed_cursor = 0
     output = folder / "audio.wav"
     spans = audio_spans(clips)
-    if managed_voice:
-        required = sum(samples(end) - samples(start) for original, start, end in spans if not original)
-        if "voice" not in inputs or inputs["voice"][1] != required:
-            raise ValueError("The synchronized narration does not match this edit. Run Merge & Synchronize again.")
+    required = sum(samples(end) - samples(start) for original, start, end in spans if not original)
+    if managed_voice and ("voice" not in inputs or inputs["voice"][1] != required):
+        raise ValueError("The synchronized narration does not match this edit. Run Merge & Synchronize again.")
+    if final and "voice" in inputs and inputs["voice"][1] > required:
+        raise ValueError(f"Narration needs {inputs['voice'][1] / RATE:.3f} s but only {required / RATE:.3f} s "
+                         "of narrated picture is available. Synchronize or adjust the duration.")
     with wave.open(str(output), "wb") as result:
         result.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
         for index, (highlight, start, end) in enumerate(spans):
@@ -101,7 +103,7 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
                 fade = min(round(.012 * RATE), count // 2)
                 edges = f"afade=t=in:ss=0:ns={fade},afade=t=out:ss={count - fade}:ns={fade}"
                 # Decode the native source interval once, then fit the output sample clock.
-                original = f"aresample={RATE}:async=1:first_pts=0,{limit},{edges}"
+                original = f"aresample={RATE}:first_pts=0,{limit},{edges}"
                 args = ["-ss", seconds(timestamp), "-t", seconds(clip.frames / movie.fps), "-i", str(movie.path)]
                 if mix and "music" in inputs and clip.role != "Ending" and not (isolated_native and clip.original):
                     path, length = inputs["music"]
@@ -187,24 +189,32 @@ def render_selection(movie: Media, analysis: Analysis, clips: list[Clip], row: i
 
 
 def render_branding(movie, path, frames, preview, destination):
+    from .media import inspect
     width, height = dimensions(movie, preview)
-    vf = (f"fps={movie.fps},scale='max(2,trunc(min({width},{height}*dar)/2)*2)':"
+    stem = inspect(path)
+    lead = max(0, round(stem.offset * movie.fps))
+    vf = (f"setpts=PTS-STARTPTS,fps={movie.fps}:round=up:eof_action=pass,scale='max(2,trunc(min({width},{height}*dar)/2)*2)':"
           f"'max(2,trunc(min({height},{width}/dar)/2)*2)',setsar=1,"
-          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=stop_mode=clone:stop={frames}")
+          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=start={lead}:stop={frames},"
+          f"setpts=N*{movie.fps.denominator}/{movie.fps.numerator}/TB")
     ffmpeg("-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(frames),
-           "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
+           "-r", str(movie.fps), "-fps_mode", "cfr", "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
            "-crf", "25" if preview else "17", "-pix_fmt", "yuv420p", "-bf", "0",
            "-video_track_timescale", str(movie.fps.numerator), str(destination))
+    count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                    "stream=nb_frames", "-of", "csv=p=0", str(destination)]).strip()
+    if count != str(frames):
+        raise RuntimeError(f"Branding normalization encoded {count} frames; expected {frames}.")
 
 
-def insert_branding_audio(movie, audio, path, start, frames, enabled, folder):
+def insert_branding_audio(clock, audio, path, enabled, folder):
     from .media import inspect
-    before = round(start * RATE / movie.fps)
-    length = round((start + frames) * RATE / movie.fps) - before
+    before = sample_at(clock.brand_start, clock.fps)
+    length = clock.brand_samples
     raw = folder / "brand.wav"
     if enabled and inspect(path).has_audio:
         ffmpeg("-i", str(path), "-map", "0:a:0", "-vn", "-af",
-               f"aresample={RATE}:async=1:first_pts=0,apad=whole_len={length},atrim=end_sample={length}",
+               f"aresample={RATE}:first_pts=0,apad=whole_len={length},atrim=end_sample={length}",
                "-ar", str(RATE), "-ac", "2", str(raw))
     else:
         ffmpeg("-f", "lavfi", "-i", f"anullsrc=r={RATE}:cl=stereo", "-af", f"atrim=end_sample={length}", str(raw))
@@ -256,14 +266,15 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output):
            "-video_size", f"{graphic.w}x{graphic.h}", "-framerate", str(movie.fps), "-i", str(rgba),
            "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "3", "-preset", "fast", "-crf", "17",
-           "-fps_mode", "passthrough", "-enc_time_base", clock,
-           "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
+           "-r", str(movie.fps), "-fps_mode", "cfr", "-bf", "0", "-enc_time_base", clock,
+           "-video_track_timescale", str(movie.fps.numerator), "-movie_timescale", str(RATE),
+           "-movflags", "+faststart", str(output))
 
 
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
-           branding=None, card=None, isolated_native=False, narration_offset=0) -> Path:
+           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None) -> Path:
     preview = destination is None
     if has_picture_gap(clips):
         raise ValueError("Fill unresolved picture gaps before rendering.")
@@ -272,6 +283,13 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     from .production import branding_timing, card_timing
     branding, card = branding or {}, card or {}
     brand_start, brand_frames = branding_timing(clips, movie.fps, branding)
+    clock = RenderClock(movie.fps, sum(clip.frames for clip in clips), brand_start, brand_frames)
+    diagnostics = {} if diagnostics is None else diagnostics
+    diagnostics.update(clock.expected())
+
+    def stage(message):
+        diagnostics["stage"] = message
+        progress(message)
     overlay_start, overlay_frames = card_timing(clips, movie.fps, branding, card, bool(voice), narration_offset)
     brand_path = Path(branding["path"]) if brand_frames else None
     poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
@@ -299,14 +317,14 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         brand_added = 0
         for index, entry in enumerate(entries, 1):
             if brand_frames and entry.position == brand_start:
-                progress("Preparing branding intro…")
+                stage("Preparing branding intro…")
                 render_branding(movie, brand_path, brand_frames, preview, folder / "branding.mp4")
                 brand_added = brand_frames
                 end_us = round((entry.position + brand_added) * 1_000_000 / movie.fps)
                 listing.extend(("file 'branding.mp4'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
                 previous_us = end_us
             clip = entry.segment
-            progress(f"Rendering video clip {index} of {len(entries)}…")
+            stage(f"Rendering video clip {index} of {len(entries)}…")
             name = f"clip-{index:04}.mp4"
             part = folder / name
             fade = fade_ending and index == len(entries) and clip.role == "Ending"
@@ -327,33 +345,50 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             listing.extend(("file 'branding.mp4'", f"duration {seconds(brand_frames / movie.fps)}"))
         concat = folder / "clips.ffconcat"
         concat.write_text("\n".join(listing) + "\n", encoding="ascii")
-        progress("Mixing narration, music and original-audio highlights…")
-        audio = audio_track(movie, clips, voice, music, folder, mix, progress, managed_voice=managed_voice, isolated_native=isolated_native)
+        stage("Mixing narration, music and original-audio highlights…")
+        audio = audio_track(movie, clips, voice, music, folder, mix, progress, managed_voice=managed_voice,
+                            isolated_native=isolated_native, final=not preview)
         if brand_frames:
-            audio = insert_branding_audio(movie, audio, brand_path, brand_start, brand_frames,
-                                          branding.get("audio", True), folder)
+            audio = insert_branding_audio(clock, audio, brand_path, branding.get("audio", True), folder)
+        with wave.open(str(audio), "rb") as pcm:
+            if pcm.getnframes() != clock.samples:
+                raise ValueError(f"PCM mix contains {pcm.getnframes()} samples; expected {clock.samples}.")
+        stage("Assembling the exact frame and sample clocks…")
         intermediate = folder / "result.mp4"
         ffmpeg("-f", "concat", "-safe", "1", "-i", str(concat), "-i", str(audio),
-               "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+               "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-bsf:v", clock.packet_clock,
+               "-c:a", "aac", "-b:a", "256k", "-movie_timescale", str(RATE),
                "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(intermediate))
+        if not preview:
+            count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=nb_frames", "-of", "csv=p=0", str(intermediate)]).strip()
+            diagnostics["assembled_video_frames"] = count
+            if count != str(clock.frames):
+                raise RuntimeError(f"Video assembly contains {count} frames; expected {clock.frames}.")
         if overlay_frames:
-            progress("Animating the film information graphic…")
+            stage("Animating the film information graphic…")
             output = folder / "film-info.mp4"
             apply_film_card(movie, intermediate, card, overlay_start, overlay_frames, preview, folder, output)
             intermediate = output
         if identities != [identity(path) if path else None for path in assets]:
             raise ValueError("An imported file changed during rendering. Import the media again.")
         if not preview:
-            streams = json.loads(invoke(["ffprobe", "-v", "error", "-show_entries",
-                "stream=codec_type,nb_frames,duration", "-of", "json", str(intermediate)]))["streams"]
-            expected_frames = sum(clip.frames for clip in clips) + brand_frames
-            video = next((stream for stream in streams if stream["codec_type"] == "video"), {})
-            sound = next((stream for stream in streams if stream["codec_type"] == "audio"), {})
-            expected_seconds = float(expected_frames / movie.fps)
-            if (int(video.get("nb_frames", 0)) != expected_frames or
-                    abs(float(video.get("duration", 0)) - expected_seconds) > .05 or
-                    abs(float(sound.get("duration", 0)) - expected_seconds) > .05):
-                raise ValueError("The encoded video or audio length differs from the validated timeline.")
-        progress("Finishing output…")
+            stage("Checking decoded video and audio clocks…")
+            try:
+                verify_output(intermediate, clock, diagnostics)
+            except ValueError:
+                if not diagnostics.get("video_clock_valid") or not overlay_frames:
+                    raise
+                # Replace only the overlay remux's AAC stream, using the original exact PCM mix.
+                diagnostics["initial_mux_audio"] = {key: val for key, val in diagnostics.items()
+                                                    if key.startswith("actual_audio")}
+                stage("Remuxing the verified picture with the original PCM mix…")
+                output = folder / "corrected-audio.mp4"
+                ffmpeg("-i", str(intermediate), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+                       "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movie_timescale", str(RATE),
+                       "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
+                intermediate = output
+                verify_output(intermediate, clock, diagnostics)
+        stage("Finishing output…")
         intermediate.replace(destination)
     return destination
