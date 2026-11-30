@@ -41,6 +41,44 @@ class ProductionTimingTests(TestCase):
                                  {"Opening", "Highlight 1", "Highlight 2", "Highlight 3", "Ending"})
                 validate(items, fps, analysis.frames)
 
+    def test_overlay_timing_follows_narration_offset_across_original_audio(self):
+        movie = Fraction(25)
+        clips = [Clip(start, start + length, 1, (), (), (), original=bool(role), role=role)
+                 for start, length, role in [(0, 110, "Opening"), (300, 110, "Opening"),
+                                             (600, 110, "Opening"), (900, 110, "Opening"),
+                                             (1200, 100, ""), (1500, 100, "Highlight 1"),
+                                             *[(1900 + i * 300, 125, "") for i in range(8)]]]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "branding.mp4"
+            path.touch()
+            branding = {"enabled": True, "path": str(path), "duration": 7}
+            card = dict(production.CARD_DEFAULTS, enabled=True, title="Film")
+            self.assertEqual(production.card_timing(clips, movie, branding, card, True), (1115, 250))
+            self.assertEqual(production.card_timing(clips, movie, branding, card, True, 105), (1320, 250))
+            self.assertEqual(production.card_timing(clips, movie, branding, card, False), (0, 0))
+
+    def test_motion_is_stable_during_hold_and_static_mode(self):
+        from PySide6.QtWidgets import QApplication
+        from movie_review_studio.motion import FilmGraphic, font_families
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        self.assertEqual(font_families(), ("Cormorant Garamond", "Inter"))
+        card = dict(production.CARD_DEFAULTS, title="Ázərbaycan · 世界の映画 " * 10, director="Göksel")
+        for width, height in ((1280, 720), (1920, 800), (720, 1280)):
+            with self.subTest(width=width, height=height):
+                graphic = FilmGraphic(width, height, card, (.12, .13))
+                self.assertGreaterEqual(graphic.x, width * .12)
+                self.assertLessEqual(graphic.y + graphic.h, height * .87)
+                frames = [graphic.frame(elapsed, 10) for elapsed in (0, .3, 3, 7, 9.4)]
+                alphas = [frame.pixelColor(2, graphic.h // 2).alpha() for frame in frames]
+                self.assertEqual(alphas[0], 0)
+                self.assertTrue(0 < alphas[1] < alphas[2])
+                self.assertTrue(0 < alphas[-1] < alphas[2])
+                self.assertEqual(frames[2], frames[3])
+                static = FilmGraphic(width, height, dict(card, animated=False))
+                self.assertEqual(static.frame(0, 10), static.frame(9.9, 10))
+
     def test_missing_branding_disabled_card_and_optional_credentials(self):
         clips = [Clip(0, 5, 1, (), (), ())]
         self.assertEqual(production.branding_timing(clips, Fraction(1),
@@ -138,7 +176,7 @@ class ProductionExportTests(TestCase):
                 self.assertGreaterEqual(brand_frames, 7)
                 overlay = report["film_information"]["start_frame"]
                 self.assertEqual(overlay, 20 + brand_frames + 20)
-                self.assertEqual(report["film_information"]["frames"], 8)
+                self.assertEqual(report["film_information"]["frames"], 10)
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     studio.export()
@@ -162,12 +200,12 @@ class ProductionExportTests(TestCase):
             self.assertAlmostEqual(np.argmax(spectrum(overlay + 1)) * 2, 1100, delta=2)
             frames = np.frombuffer(ffmpeg("-i", str(out), "-an", "-pix_fmt", "rgb24", "-f", "rawvideo",
                                          "-threads", "1", "pipe:1", binary=True), dtype=np.uint8).reshape(-1, 180, 320, 3)
-            region = frames[:, 10:13, 90:130].astype(np.int16)
-            graphite = np.array([26, 28, 31])
+            region = frames[:, 150:153, 30:85].astype(np.int16)
+            graphite = np.array([16, 18, 17])
             deviations = np.abs(region - graphite).max(axis=3)
-            self.assertGreater((deviations[overlay + 1] < 12).mean(), .8)
-            self.assertLess((deviations[overlay - 1] < 12).mean(), .3)
-            self.assertLess((deviations[overlay + 8] < 12).mean(), .3)
+            self.assertGreater((deviations[overlay + 3] < 10).mean(), .8)
+            self.assertLess((deviations[overlay - 1] < 10).mean(), .3)
+            self.assertLess((deviations[overlay + 10] < 10).mean(), .3)
             self.assertGreater(frames[21, 90, 160, 1], 90)
             self.assertLess(frames[21, 90, 5, :].max(), 12)
             studio.close()

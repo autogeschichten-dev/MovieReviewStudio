@@ -15,8 +15,8 @@ FIELDS = {
     "title": "Film title", "original_title": "Original film title", "year": "Release year",
     "genre": "Genre", "director": "Director", "country": "Country", "rating": "IMDb rating",
 }
-CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 8,
-                 "position": "Upper left", "scale": 100, "opacity": 82}
+CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 10, "entrance": 1.8, "exit": 1.2,
+                 "position": "Lower left", "scale": 100, "opacity": 82, "animated": True}
 
 
 def media_duration(path):
@@ -32,13 +32,29 @@ def branding_timing(clips, fps, branding):
     return first, ceil(Fraction(str(branding["duration"])) * fps)
 
 
-def card_timing(clips, fps, branding, card, has_voice):
+def narration_start(clips, fps, branding, offset_frames=0):
+    brand_at, brand_frames = branding_timing(clips, fps, branding)
+    cursor = 0
+    for clip in clips:
+        if not clip.movie_audio:
+            if offset_frames < clip.frames:
+                frame = cursor + offset_frames
+                return frame + (brand_frames if frame >= brand_at else 0)
+            offset_frames -= clip.frames
+        cursor += clip.frames
+    return None
+
+
+def card_timing(clips, fps, branding, card, has_voice, offset_frames=0):
     if not has_voice or not card.get("enabled") or not any(card.get(key) for key in (*FIELDS, "poster")):
         return 0, 0
-    narration = sum(c.frames for c in takewhile(lambda c: c.movie_audio, clips))
-    first, brand_frames = branding_timing(clips, fps, branding)
-    start = narration + (brand_frames if narration >= first else 0) + round(card.get("delay", 20) * fps)
-    duration = min(round(card.get("duration", 8) * fps), sum(c.frames for c in clips) + brand_frames - start)
+    narration = narration_start(clips, fps, branding, offset_frames)
+    if narration is None:
+        return 0, 0
+    _, brand_frames = branding_timing(clips, fps, branding)
+    start = narration + round(card.get("delay", CARD_DEFAULTS["delay"]) * fps)
+    duration = min(round(card.get("duration", CARD_DEFAULTS["duration"]) * fps),
+                   sum(c.frames for c in clips) + brand_frames - start)
     return start, max(0, duration)
 
 
@@ -94,59 +110,3 @@ def movie_details(cache, key, imdb_id):
     if poster:
         fields["poster"] = poster
     return fields
-
-
-def card_image(width, height, card, destination):
-    from PySide6.QtCore import QRect, Qt
-    from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter
-
-    scale = card.get("scale", 100) / 100
-    unit = max(1, round(min(width / 1280, height / 720) * 16 * scale))
-    poster = QImage(card.get("poster", ""))
-    edge = 2 * unit
-    poster_width = 7 * unit if not poster.isNull() else 0
-    box_width = min(width - 2 * edge, 38 * unit)
-    box_height = min(height - 2 * edge, 13 * unit)
-    image = QImage(box_width, box_height, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-    surface = QColor(26, 28, 31, round(255 * card.get("opacity", 82) / 100))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(surface)
-    painter.drawRoundedRect(image.rect(), unit // 2, unit // 2)
-    if poster_width:
-        cover = poster.scaled(poster_width, box_height - 2 * unit,
-                              Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        painter.drawImage(unit + (poster_width - cover.width()) // 2, (box_height - cover.height()) // 2, cover)
-    left = edge + poster_width
-    available = max(1, box_width - left - unit)
-    title_font = QFont("Georgia")
-    title_font.setPixelSize(round(unit * 2.4))
-    painter.setFont(title_font)
-    painter.setPen(QColor("#f6f1e7"))
-    title = card.get("title") or card.get("original_title", "")
-    text_box = QRect(left, unit, available, 6 * unit)
-    painter.drawText(text_box, int(Qt.TextFlag.TextWordWrap) | int(Qt.AlignmentFlag.AlignVCenter), title)
-    secondary = QFont("Segoe UI")
-    secondary.setPixelSize(round(unit * 1.12))
-    painter.setFont(secondary)
-    metrics = QFontMetrics(secondary)
-    rows = [
-        "  ·  ".join(card[k] for k in ("year", "genre") if card.get(k)),
-        "  ·  ".join(card[k] for k in ("director", "country") if card.get(k)),
-        f'★  IMDb {card["rating"]}' if card.get("rating") else "",
-    ]
-    if card.get("original_title") and card["original_title"] != title:
-        rows.insert(0, card["original_title"])
-    y = 7 * unit
-    for row in filter(None, rows):
-        painter.setPen(QColor("#ceb582") if row.startswith("★") else QColor("#eee9df"))
-        painter.drawText(left, y, metrics.elidedText(row, Qt.TextElideMode.ElideRight, available))
-        y += round(1.35 * unit)
-    painter.end()
-    if not image.save(str(destination)):
-        raise ValueError("The film information graphic could not be saved.")
-    position = card.get("position", "Upper left")
-    return (width - box_width - edge if position.endswith("right") else edge,
-            height - box_height - edge if position.startswith("Lower") else edge)

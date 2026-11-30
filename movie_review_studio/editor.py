@@ -157,11 +157,10 @@ class Timeline(QWidget):
         if self.total:
             self.paint_ruler(painter, event.rect())
             self.paint_clips(painter, event.rect())
-            from .production import card_timing
             studio = self.studio
-            card = card_timing(studio.clips, studio.movie.fps, studio.branding, studio.film_card, bool(studio.voice))
+            card = studio.film_overlay_timing()
             for (first, length), y, color, name in ((self.branding, 172, "#54867c", "Branding intro"),
-                                                      (card, 198, "#82714b", "Film information")):
+                                                      (card, 198, "#82714b", "Film information overlay")):
                 if length:
                     x = self.x_at(first)
                     box = QRectF(x, y, max(2, self.x_at(first + length) - x), 19)

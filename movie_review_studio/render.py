@@ -4,6 +4,7 @@ from pathlib import Path
 from fractions import Fraction
 import hashlib
 import json
+import math
 import shutil
 import tempfile
 import wave
@@ -222,37 +223,47 @@ def insert_branding_audio(movie, audio, path, start, frames, enabled, folder):
 
 def apply_film_card(movie, video, card, start, frames, preview, folder, output):
     from PySide6.QtGui import QImage
-    from .production import card_image
-    still = folder / "film-card.png"
-    width, height = dimensions(movie, preview)
-    x, y = card_image(width, height, card, still)
-    # Supply an explicit RGBA stream. The bundled FFmpeg may not bind the PNG
-    # image sequence to a complex filter graph on Windows.
-    image = QImage(str(still)).convertToFormat(QImage.Format.Format_RGBA8888)
-    if image.isNull():
-        raise ValueError("The film information graphic could not be prepared.")
+    from .motion import FilmGraphic, picture_insets
+    from .media import Cancelled, cancellation
+
+    graphic = FilmGraphic(*dimensions(movie, preview), card, picture_insets(movie.path, movie.duration))
     rgba = folder / "film-card.rgba"
-    rgba.write_bytes(image.constBits())
-    first, span = float(start / movie.fps), float(frames / movie.fps)
-    fade = min(.45, span / 3)
-    # Alpha fades keep the movie visible throughout the slide.
-    filters = (
-        f"[1:v:0]loop=loop=-1:size=1:start=0,trim=duration={span},fade=t=in:st=0:d={fade}:alpha=1,"
-        f"fade=t=out:st={span-fade}:d={fade}:alpha=1,setpts=PTS+{first}/TB[card];"
-        f"[0:v][card]overlay=x='{x}-12*max(0,1-(t-{first})/{fade})':y={y}:"
-        f"enable='gte(t,{first})*lt(t,{first+span})':eof_action=pass:repeatlast=0[v]"
-    )
+    span = float(frames / movie.fps)
+    stop = cancellation.get()
+    if graphic.animated:
+        entrance, exit_time = graphic.animation_times(span)
+        hold_start = math.ceil(entrance * movie.fps)
+        hold_end = math.floor((span - exit_time) * movie.fps) + 1
+    else:
+        hold_start, hold_end = 0, frames
+    skip = max(0, hold_end - hold_start - 1)
+    with rgba.open("wb") as stream:
+        for index in range(frames):
+            if hold_start < index < hold_end:
+                continue
+            if stop is not None and stop.is_set():
+                raise Cancelled()
+            image = graphic.frame(float(index / movie.fps), span).convertToFormat(QImage.Format.Format_RGBA8888)
+            stream.write(image.constBits())
+    clock = f"{movie.fps.denominator}/{movie.fps.numerator}"
+    repeat = f"loop=loop={skip}:size=1:start={hold_start}," if skip else ""
+    # Stamp both streams on the same integer frame clock before framesync.
+    filters = (f"[0:v]settb={clock},setpts=N[base];"
+               f"[1:v:0]{repeat}settb={clock},setpts=N+{start}[card];"
+               f"[base][card]overlay=x={graphic.x}:y={graphic.y}:"
+               "eof_action=pass:repeatlast=0[v]")
     ffmpeg("-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
-           "-video_size", f"{image.width()}x{image.height()}", "-framerate", str(movie.fps), "-i", str(rgba),
+           "-video_size", f"{graphic.w}x{graphic.h}", "-framerate", str(movie.fps), "-i", str(rgba),
            "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
-           "-c:v", "libx264", "-threads", "3", "-preset", "fast", "-crf", "17", "-fps_mode", "passthrough",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "3", "-preset", "fast", "-crf", "17",
+           "-fps_mode", "passthrough", "-enc_time_base", clock,
            "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
 
 
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
-           branding=None, card=None, isolated_native=False) -> Path:
+           branding=None, card=None, isolated_native=False, narration_offset=0) -> Path:
     preview = destination is None
     if has_picture_gap(clips):
         raise ValueError("Fill unresolved picture gaps before rendering.")
@@ -261,7 +272,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     from .production import branding_timing, card_timing
     branding, card = branding or {}, card or {}
     brand_start, brand_frames = branding_timing(clips, movie.fps, branding)
-    overlay_start, overlay_frames = card_timing(clips, movie.fps, branding, card, bool(voice))
+    overlay_start, overlay_frames = card_timing(clips, movie.fps, branding, card, bool(voice), narration_offset)
     brand_path = Path(branding["path"]) if brand_frames else None
     poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
     poster = poster if poster and poster.is_file() else None
@@ -269,7 +280,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     entries = timeline_entries(clips, movie.fps)
     identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
-                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native)
+                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v1")
     if managed_voice:
         key_data += ("managed-narration",)
     if fade_ending:

@@ -13,7 +13,7 @@ import math
 import sys
 
 from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, QThreadPool, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut, QValidator
+from PySide6.QtGui import QImage, QDesktopServices, QKeySequence, QPixmap, QShortcut, QValidator
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -24,14 +24,15 @@ from PySide6.QtWidgets import (
 )
 
 from .analysis import analyze, atomic_json, fingerprint_highlight
-from .media import Cancelled, cancellation, identity, inspect, invoke
+from .media import Cancelled, cancellation, ffmpeg, identity, inspect, invoke, video_seek
 from . import adaptive, director, local_ai, narration, production
 from .normalize import prepare_movie
 from .ai_settings import AISettingsDialog, model_choices, settings as ai_settings
 from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
                     timeline_entries, timeline_validation_report, validate)
-from .render import Mix, render, render_selection
+from .motion import FilmGraphic, font_families, picture_insets
+from .render import Mix, dimensions, render, render_selection
 from .smart import AudioEvidence, LocalWhisper, assemble, audio_evidence, suggest_highlights
 from .voice_manager import VoiceManager
 
@@ -112,6 +113,9 @@ class Studio(QMainWindow):
     def __init__(self, cache):
         super().__init__()
         self.cache = cache
+        self.project_path = None
+        self.scrub_graphic = None
+        font_families()
         self.movie = self.analysis = self.source_key = None
         self.voice = self.music = None
         self.duration_mode = "auto"
@@ -379,7 +383,7 @@ class Studio(QMainWindow):
         self.load_player(path, "Branding intro", muted=not branding.get("audio", True))
 
     def configure_film_card(self):
-        from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QInputDialog
+        from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QInputDialog
         dialog = QDialog(self)
         dialog.setWindowTitle("Film Information Manager")
         form = QFormLayout(dialog)
@@ -442,6 +446,25 @@ class Studio(QMainWindow):
             widget.setValue(self.film_card[name])
             knobs[name] = widget
             form.addRow(label, widget)
+        for name, label in (("entrance", "Entrance (seconds)"), ("exit", "Exit (seconds)")):
+            widget = QDoubleSpinBox()
+            widget.setRange(.1, 60)
+            widget.setSingleStep(.1)
+            widget.setValue(self.film_card[name])
+            knobs[name] = widget
+            form.addRow(label, widget)
+        last_duration = knobs["duration"].value()
+
+        def scale_motion(duration):
+            nonlocal last_duration
+            for name in ("entrance", "exit"):
+                knobs[name].setValue(knobs[name].value() * duration / last_duration)
+            last_duration = duration
+
+        knobs["duration"].valueChanged.connect(scale_motion)
+        animated = QCheckBox("Animate graphic")
+        animated.setChecked(self.film_card["animated"])
+        form.addRow(animated)
         position = QComboBox()
         position.addItems(["Upper left", "Upper right", "Lower left", "Lower right"])
         position.setCurrentText(self.film_card["position"])
@@ -450,19 +473,11 @@ class Studio(QMainWindow):
         def values():
             return dict({name: field.text().strip() for name, field in fields.items()},
                         poster=poster.text().strip(), enabled=enabled.isChecked(), position=position.currentText(),
+                        animated=animated.isChecked(),
                         **{name: widget.value() for name, widget in knobs.items()})
 
         def preview():
-            with tempfile.TemporaryDirectory(dir=self.cache) as folder:
-                path = Path(folder) / "preview.png"
-                production.card_image(960, 540, values(), path)
-                view = QDialog(dialog)
-                view.setWindowTitle("Film information preview")
-                layout = QVBoxLayout(view)
-                image = QLabel()
-                image.setPixmap(QPixmap(str(path)))
-                layout.addWidget(image)
-                view.exec()
+            self.preview_film_graphic(dialog, values())
 
         row = QHBoxLayout()
         for text, action in (("Search by title and year", lookup), ("Import poster…", pick_poster), ("Preview graphic", preview)):
@@ -478,6 +493,97 @@ class Studio(QMainWindow):
             ai_settings().setValue("production/omdb_key", key.text().strip())
             self.invalidate_preview()
             self.refresh()
+            if self.project_path is not None:
+                saved = json.loads(self.project_path.read_text(encoding="utf-8"))
+                saved["film_card"] = self.film_card
+                atomic_json(self.project_path, saved)
+                self.statusBar().showMessage("Film information overlay settings saved.")
+            else:
+                self.statusBar().showMessage("Film information overlay settings applied.")
+
+    def film_narration_offset(self):
+        if self.movie and self.voice_sync_valid() and self.voice_sync["schedule"]:
+            return int(self.voice_sync["schedule"][0][0] * self.movie.fps / narration.RATE)
+        return 0
+
+    def film_overlay_timing(self, card=None):
+        if not self.movie:
+            return 0, 0
+        return production.card_timing(self.clips, self.movie.fps, self.branding,
+                                      self.film_card if card is None else card, bool(self.voice),
+                                      self.film_narration_offset())
+
+    def preview_film_graphic(self, parent, card):
+        from PySide6.QtWidgets import QDialog
+        fps = self.movie.fps if self.movie else 30
+        width, height = dimensions(self.movie, True) if self.movie else (640, 360)
+        start, count = self.film_overlay_timing(dict(card, enabled=True))
+        count = count or round(card["duration"] * fps)
+        background = QImage(width, height, QImage.Format.Format_RGB32)
+        background.fill(Qt.GlobalColor.black)
+        if self.movie:
+            entry = next((item for item in self.entries if item.position <= start < item.position + item.segment.frames
+                          and not item.segment.gap), None)
+            source = entry.segment.start + start - entry.position if entry else 0
+            movie = replace(self.movie, offset=self.analysis.offset) if self.analysis else self.movie
+            try:
+                data = ffmpeg(*video_seek(movie, source), "-map", "0:v:0", "-frames:v", "1",
+                              "-vf", f"scale={width}:{height},setsar=1", "-f", "image2pipe", "-c:v", "png",
+                              "pipe:1", binary=True)
+                still = QImage.fromData(data)
+                if not still.isNull():
+                    background = still
+            except (OSError, RuntimeError):
+                logging.warning("Could not decode a movie frame for the graphic preview.")
+        insets = picture_insets(self.movie.path, self.movie.duration) if self.movie else (0., 0.)
+        graphic = FilmGraphic(width, height, card, insets)
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("Film information overlay")
+        layout = QVBoxLayout(dialog)
+        display = QLabel()
+        display.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(display)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setAccessibleName("Animation playhead")
+        slider.setRange(0, max(0, count - 1))
+        layout.addWidget(slider)
+        controls = QHBoxLayout()
+        timer = QTimer(dialog)
+        timer.setInterval(max(8, round(500 / fps)))
+        anchor_frame = 0
+        anchor_time = 0.
+
+        def draw(index):
+            display.setPixmap(QPixmap.fromImage(graphic.composite(background, float(index / fps), float(count / fps))))
+
+        def play():
+            nonlocal anchor_frame, anchor_time
+            if slider.value() == slider.maximum():
+                slider.setValue(0)
+            anchor_frame, anchor_time = slider.value(), monotonic()
+            timer.start()
+
+        def replay():
+            slider.setValue(0)
+            play()
+
+        def advance():
+            index = anchor_frame + int((monotonic() - anchor_time) * fps)
+            slider.setValue(min(index, slider.maximum()))
+            if index >= slider.maximum():
+                timer.stop()
+
+        timer.timeout.connect(advance)
+        slider.sliderPressed.connect(timer.stop)
+        slider.valueChanged.connect(draw)
+        for text, action in (("Play", play), ("Pause", timer.stop), ("Replay", replay)):
+            controls.addWidget(self.button(text, action))
+        layout.addLayout(controls)
+        draw(0)
+        play()
+        dialog.exec()
+        timer.stop()
+
 
     def cut_tab(self):
         layout = QVBoxLayout()
@@ -1233,6 +1339,9 @@ class Studio(QMainWindow):
         self.final_summary = QLabel()
         self.final_summary.setWordWrap(True)
         layout.addWidget(self.final_summary)
+        self.film_export_status = QLabel()
+        layout.addWidget(self.film_export_status)
+        layout.addWidget(self.button("Edit film information overlay…", self.configure_film_card))
         gap_form = QFormLayout()
         self.source_gap = QSpinBox()
         self.source_gap.setRange(5, 120)
@@ -1391,6 +1500,7 @@ class Studio(QMainWindow):
 
     def apply_movie(self, result):
         self.movie, self.source_key = result
+        self.project_path = None
         self.recovery_panel.hide()
         self.evidence_status.hide()
         self.planning_resume = None
@@ -2371,18 +2481,22 @@ class Studio(QMainWindow):
         voice = self.voice if assembly else None
         music = self.music if assembly else None
         label = "Montage preview" if assembly else "Source range preview"
+        narration_offset = self.film_narration_offset() if assembly else 0
         self.background("Preparing preview…", lambda progress: render(self.movie, self.analysis, clips, voice,
                         music, self.cache, progress, mix=self.mix if assembly else None,
                         managed_voice=assembly and self.voice_sync_valid(),
                         fade_ending=assembly and self.cinema_settings.get("fade", False),
                         branding=self.branding if assembly else None, card=self.film_card if assembly else None,
+                        narration_offset=narration_offset,
                         isolated_native=self.cinema_settings.get("extended", False)), lambda path: self.load_player(
                         path, label, montage=assembly))
 
-    def load_player(self, path, label, *, source=False, montage=False, entry=None, position=0, autoplay=True, muted=False):
+    def load_player(self, path, label, *, source=False, montage=False, entry=None, position=0, autoplay=True, muted=False,
+                    scrub_graphic=None):
         self.montage_playback = False
         self.pending_play = False
         self.browser_preview_token = None
+        self.scrub_graphic = scrub_graphic
         self.player.stop()
         self.audio.setMuted(muted)
         self.pause_on_frame = not autoplay
@@ -2427,11 +2541,19 @@ class Studio(QMainWindow):
             self.player.pause()
             image = frame.toImage()
             if not image.isNull():
+                if self.scrub_graphic:
+                    elapsed, duration = self.scrub_graphic
+                    width, height = dimensions(self.movie, True)
+                    image = image.scaled(width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+                    insets = picture_insets(self.movie.path, self.movie.duration)
+                    image = FilmGraphic(width, height, self.film_card, insets).composite(image, elapsed, duration)
                 self.still.setPixmap(QPixmap.fromImage(image).scaled(
                     self.video_stack.size(), Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation))
 
     def invalidate_preview(self):
+        self.scrub_graphic = None
         keep_source = self.source_playback and self.play_entry is None
         self.play_entry = None
         self.play_offset = 0
@@ -2483,8 +2605,11 @@ class Studio(QMainWindow):
             entry = self.entries[row]
             source_frame = entry.segment.start + frame - entry.position
             position = max(0, round((source_frame / self.movie.fps + self.analysis.offset) * 1000))
+            first, length = self.film_overlay_timing()
+            graphic = ((float((frame - first) / self.movie.fps), float(length / self.movie.fps))
+                       if first <= frame < first + length else None)
             self.load_player(self.movie.path, "Clip source frame", source=True, position=position,
-                             autoplay=False, muted=True, entry=entry)
+                             autoplay=False, muted=True, entry=entry, scrub_graphic=graphic)
             self.timeline.set_frame(frame)
             self.set_active_clip(row)
         self.playhead.setText(f"Montage  ·  {clock(frame / self.movie.fps)}  ·  Clip {row + 1}")
@@ -2628,6 +2753,18 @@ class Studio(QMainWindow):
         self.final_summary.setText(f"{len(entries)} video segments · {clock(cursor / movie.fps if movie else 0)}\n"
                                    f"{duration_text}\n"
                                    "H.264 video · AAC stereo · MP4")
+        first, length = self.film_overlay_timing()
+        if length:
+            graphic_status = f"{clock(first / movie.fps)} – {clock((first + length) / movie.fps)}"
+        elif not self.film_card.get("enabled"):
+            graphic_status = "Disabled"
+        elif not self.voice:
+            graphic_status = "Awaiting narration"
+        elif not any(self.film_card.get(key) for key in (*production.FIELDS, "poster")):
+            graphic_status = "Add film metadata or a poster"
+        else:
+            graphic_status = "Outside the montage timeline"
+        self.film_export_status.setText(f"Film information overlay · {graphic_status}")
         conflicts = 0
         if movie and self.clips:
             conflicts = len(fragment_issues(self.clips, movie.fps, self.analysis.frames, self.source_gap.value()))
@@ -2644,7 +2781,9 @@ class Studio(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save selected clips", "Review.mrs.json", "Review edit (*.mrs.json)")
         if not path:
             return
-        destination = Path(path)
+        self.write_project(Path(path))
+
+    def write_project(self, destination):
         self.check_output_path(destination)
         linked = director.placements(self.script, self.clips, self.movie.fps)
         atomic_json(destination, {
@@ -2664,6 +2803,7 @@ class Studio(QMainWindow):
                             [[part.start, part.end, True] if part.gap else [part.start, part.end] for part in c.picture]] for c in self.highlights],
             "clips": [[c.start, c.end, c.highlight, c.original, c.role] + ([c.locked, c.gap] if c.locked or c.gap else []) for c in self.clips],
         })
+        self.project_path = destination
         self.statusBar().showMessage(f"Saved edit to {destination}")
 
     def open_project(self):
@@ -2763,6 +2903,7 @@ class Studio(QMainWindow):
         def apply(result):
             (payload, self.movie, self.analysis, self.highlights, self.clips, tracks, self.waves,
              manager, parts, self.voice_recording) = result
+            self.project_path = Path(path)
             self.branding = payload.get("branding", {})
             self.film_card = dict(production.CARD_DEFAULTS, **payload.get("film_card", {}))
             self.duration_mode = payload.get("duration_mode", "auto")
@@ -2831,7 +2972,7 @@ class Studio(QMainWindow):
             for fragment in report["fragments"]:
                 if fragment["timeline_start_frame"] >= start:
                     fragment["timeline_start_frame"] += length
-        start, length = production.card_timing(self.clips, fps, self.branding, self.film_card, bool(self.voice))
+        start, length = self.film_overlay_timing()
         if length:
             report["film_information"] = {"start_frame": start, "frames": length}
         return report
@@ -2880,7 +3021,8 @@ class Studio(QMainWindow):
                             destination=destination, mix=self.mix, min_gap=min_gap,
                             managed_voice=self.voice_sync_valid(), fitted_duration=self.fitted_narration(),
                             fade_ending=self.cinema_settings.get("fade", False), narration_samples=self.adaptive_samples(),
-                            branding=self.branding, card=self.film_card, isolated_native=self.cinema_settings.get("extended", False))
+                            branding=self.branding, card=self.film_card, narration_offset=self.film_narration_offset(),
+                            isolated_native=self.cinema_settings.get("extended", False))
             atomic_json(report_path, report)
             return output
 

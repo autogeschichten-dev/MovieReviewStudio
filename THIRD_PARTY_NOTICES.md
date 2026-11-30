@@ -9,3 +9,5 @@ The portable ZIP includes the FFmpeg/x264 license and corresponding source in `F
 The multi-part narration package also includes LAME 3.100 for MP3 encoding. LAME's corresponding source archive and LGPL notice are in `FFmpeg-Source`, alongside the pinned build script.
 
 The VFR normalization build includes NVIDIA Video Codec interface headers. The pinned header source and license are in `FFmpeg-Source/nv-codec-headers.zip`. Encoding uses the installed NVIDIA driver when available.
+
+The UNSPOKEN film information overlay bundles Cormorant Garamond and Inter under the SIL Open Font License 1.1. The complete notices are included with the fonts in `movie_review_studio/assets/fonts`.
