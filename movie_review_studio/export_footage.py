@@ -1,0 +1,120 @@
+"""Verify the exact source frames used by the renderer, including saved edits."""
+from dataclasses import replace
+from fractions import Fraction
+from functools import lru_cache
+
+import cv2
+import numpy as np
+
+from . import footage
+from .analysis import source_fragment
+from .media import ffmpeg, video_seek
+from .model import overlaps, validate, video_segments
+
+
+@lru_cache(maxsize=1)
+def face_detector():
+    return cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+
+
+def inspect_fragment(movie, clip, source_frames):
+    size = (320, 180)
+    raw = ffmpeg(*video_seek(movie, clip.start), "-map", "0:v:0", "-an", "-sn",
+                 "-vf", f"scale={size[0]}:{size[1]},format=gray", "-frames:v", str(clip.frames),
+                 "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-threads", "1",
+                 "pipe:1", binary=True)
+    expected = clip.frames * size[0] * size[1]
+    if len(raw) != expected:
+        return "INCOMPLETE_SOURCE"
+    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0])
+    # Output is full-range grayscale. Only discard nearly uniform black here.
+    for gray in pixels:
+        if np.mean(gray <= 14) >= .995 and np.std(gray) < 8:
+            return "BLACK_FRAME"
+    step = max(1, round(movie.fps / 5))
+    evidence = [footage.observe(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+                for gray in pixels[::step]]
+    face = False
+    if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
+        detector = face_detector()
+        face = not detector.empty() and any(len(detector.detectMultiScale(
+            pixels[index], 1.18, 4, minSize=(25, 25))) for index in {0, clip.frames // 2})
+    category, _ = footage.classify(evidence, boundary=clip.start < source_frames * .12,
+                                   tail=clip.start >= source_frames * .78, has_faces=face)
+    return None if category == "CLEAN_MOVIE_SCENE" else category
+
+
+def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress):
+    result = list(clips)
+    screened = {}
+    rejected = getattr(analysis, "rejected", ())
+    repairs = diagnostics.setdefault("footage_repairs", [])
+
+    def check(clip):
+        key = clip.start, clip.end
+        if key not in screened:
+            recorded = next((row["classification"] for row in rejected
+                             if clip.start < row["end"] and row["start"] < clip.end
+                             and row["classification"] != "OUTSIDE_SOURCE_RANGE"), None)
+            screened[key] = (recorded or ("PRODUCTION_LOGO" if clip.production_card else
+                                         inspect_fragment(movie, clip, analysis.frames)))
+        return screened[key]
+
+    for i, edit in enumerate(result):
+        progress(f"Checking selected source footage · {i + 1}/{len(result)}")
+        reason = next((risk for part in video_segments(edit, movie.fps) if (risk := check(part))), None)
+        if reason is None:
+            continue
+        item = {"clip": i + 1, "rejected_source_frames": [edit.start, edit.end], "classification": reason}
+        repairs.append(item)
+        if edit.highlight or edit.locked:
+            raise ValueError(f"Clip {i + 1} contains {reason.lower().replace('_', ' ')}. Replace this protected "
+                             "or legacy edit in Smart Editor before exporting.")
+        other = [clip for index, clip in enumerate(result) if index != i]
+        ordered = all(a.start <= b.start for a, b in zip(result, result[1:]))
+        lo = other[i-1].end if ordered and i else 0
+        hi = other[i].start if ordered and i < len(other) else analysis.frames
+        candidates = sorted(
+            (c for c in analysis.candidates if c.frames >= edit.frames and not c.production_card
+             and c.start >= lo and c.start + edit.frames <= hi),
+            key=lambda c: (c.shot != edit.shot, abs(c.start - edit.start), -c.score))
+        for candidate in candidates:
+            cut = replace(candidate, end=candidate.start + edit.frames)
+            if any(overlaps(cut, old) for old in other) or check(cut):
+                continue
+            if cut.end < candidate.end:
+                cut = source_fragment(movie, analysis, cut.start, cut.end, cache)
+            cut = replace(cut, role=edit.role, original=edit.original, muted=edit.muted)
+            proposed = [*result[:i], cut, *result[i+1:]]
+            try:
+                validate(proposed, movie.fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
+            except ValueError:
+                continue
+            result[i] = cut
+            item["replacement_source_frames"] = [cut.start, cut.end]
+            break
+        else:
+            raise ValueError(f"Clip {i + 1} contains {reason.lower().replace('_', ' ')}. No clean replacement "
+                             f"of {float(Fraction(edit.frames) / movie.fps):.3f} seconds fits its neighbors. "
+                             "Select another scene or regenerate the montage.")
+    diagnostics["footage_source_fragments_checked"] = len(screened)
+    return result
+
+
+def verify_black(path, clock, fade_ending, diagnostics):
+    ranges = footage.decoded_black(path, clock.fps, clock.frames)
+    brand_end = clock.brand_start + clock.brand_frames
+    ending = clock.frames - round(clock.fps) if fade_ending else clock.frames
+    rows = []
+    for a, b in ranges:
+        branding = (clock.brand_frames and clock.brand_start <= a < b <= brand_end
+                    and (b - a) / clock.fps <= Fraction(3, 4))
+        authored = ending <= a < b
+        rows.append({"start_frame": a, "end_frame": b,
+                     "kind": "branding transition" if branding else "ending fade" if authored else "unwanted"})
+    diagnostics["decoded_black_intervals"] = rows
+    unwanted = [row for row in rows if row["kind"] == "unwanted"]
+    if unwanted:
+        first = unwanted[0]
+        raise ValueError(f"Decoded export contains {len(unwanted)} unexpected black interval(s). "
+                         f"The first starts at {float(first['start_frame']/clock.fps):.3f} seconds.")

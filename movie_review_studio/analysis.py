@@ -18,7 +18,7 @@ from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlig
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-7"
+VERSION = "analysis-8"
 THUMBNAIL_VERSION = "analysis-6"
 
 
@@ -157,8 +157,8 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
         metrics.clear()
         samples.clear()
 
-    command = [tool_path("ffmpeg"), "-nostdin", "-v", "error", "-threads", "2", "-i", str(media.path),
-               "-map", "0:v:0", "-an", "-sn", "-filter_threads", "2", "-vf", f"scale={WIDTH}:{HEIGHT}",
+    command = [tool_path("ffmpeg"), "-nostdin", "-v", "info", "-threads", "2", "-i", str(media.path),
+               "-map", "0:v:0", "-an", "-sn", "-filter_threads", "2", "-vf", f"{footage.BLACK_FILTER},scale={WIDTH}:{HEIGHT}",
                "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-threads", "1", "pipe:1"]
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=errors,
@@ -203,7 +203,16 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
         if process.wait():
             errors.seek(0)
             raise RuntimeError(errors.read().decode("utf-8", "replace").strip() or "Movie decoding failed.")
+        errors.seek(0)
+        # FFmpeg rebases the input to its format start before running the filter.
+        detected = footage.black_intervals(errors.read().decode("utf-8", "replace"),
+                                           media.fps, count, origin=offset)
     finish()
+    for first, end in detected:
+        if any(c.start < end and first < c.end for c in candidates):
+            rejected.append(dict(start=first, end=end, classification="BLACK_FRAME",
+                                 reason="FFmpeg blackdetect found a blank interval"))
+    candidates = [c for c in candidates if not any(c.start < b and a < c.end for a, b in detected)]
     if black_start is not None:
         rejected.append(dict(start=black_start, end=index, classification="BLACK_FRAME", reason="No picture detail"))
     if index != count:

@@ -110,3 +110,23 @@ def movie_details(cache, key, imdb_id):
     if poster:
         fields["poster"] = poster
     return fields
+
+
+def require_card_timing(clips, fps, branding, card, has_voice, offset_frames=0):
+    """Report why an enabled card cannot be scheduled instead of omitting it."""
+    if not card.get("enabled"):
+        return 0, 0
+    if not any(card.get(key) for key in (*FIELDS, "poster")):
+        raise ValueError("Film information overlay is enabled. Enter film metadata or add a poster.")
+    if not has_voice:
+        raise ValueError("Film information overlay is enabled. Merge & Synchronize narration so its start is known.")
+    narration = narration_start(clips, fps, branding, offset_frames)
+    if narration is None:
+        raise ValueError("Film information overlay is enabled but the timeline has no narrated picture.")
+    start, frames = card_timing(clips, fps, branding, card, has_voice, offset_frames)
+    requested = round(card.get("duration", CARD_DEFAULTS["duration"]) * fps)
+    if requested <= 0:
+        raise ValueError("Film information overlay duration must cover at least one video frame.")
+    if frames < requested:
+        raise ValueError("Film information overlay runs past the montage. Shorten its delay or duration in Film Information Manager.")
+    return start, frames

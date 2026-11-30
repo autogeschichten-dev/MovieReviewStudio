@@ -534,6 +534,7 @@ class Studio(QMainWindow):
         for text, action in (("Search by title and year", lookup), ("Import poster…", pick_poster), ("Preview graphic", preview)):
             row.addWidget(self.button(text, action))
         form.addRow(row)
+        form.addRow(self.button("Test Overlay — 15 Seconds", lambda: self.test_film_overlay(values())))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -551,6 +552,41 @@ class Studio(QMainWindow):
                 self.statusBar().showMessage("Film information overlay settings saved.")
             else:
                 self.statusBar().showMessage("Film information overlay settings applied.")
+
+    def test_film_overlay(self, card):
+        from time import time_ns
+        self.require_movie(True)
+        if not any(card.get(key) for key in (*production.FIELDS, "poster")):
+            raise ValueError("Enter film metadata or add a poster before testing the overlay.")
+        goal = round(15 * self.movie.fps)
+        entries = timeline_entries(self.clips, self.movie.fps)
+        selected = max(0, self.selected_clip_row)
+        if sum(entry.segment.frames for entry in entries[selected:]) < goal:
+            selected = 0
+        clips = []
+        remaining = goal
+        for entry in entries[selected:]:
+            clip = entry.segment
+            clips.append(replace(clip, end=clip.start + min(remaining, clip.frames), highlight=False,
+                                  original=False, role="", locked=False, picture=(), cuts=()))
+            remaining -= clips[-1].frames
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError("Generate or select at least 15 seconds of movie picture before testing the overlay.")
+        path = self.cache / f"film-overlay-test-{time_ns()}.mp4"
+        gap = self.source_gap.value()
+
+        def done(result):
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(result))):
+                self.statusBar().showMessage(f"Overlay test opened · {result}")
+            else:
+                QMessageBox.information(self, "Overlay test ready", str(result))
+
+        self.background("Exporting the 15-second overlay test…",
+                        lambda progress: render(self.movie, self.analysis, clips, None, None, self.cache,
+                                                progress, destination=path, min_gap=gap,
+                                                card=dict(card, enabled=True), overlay_test=True), done)
 
     def branding_frames(self, clips):
         return production.branding_timing(clips, self.movie.fps, self.branding)

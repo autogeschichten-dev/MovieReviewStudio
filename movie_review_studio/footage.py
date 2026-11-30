@@ -15,6 +15,7 @@ class Evidence:
     rows: tuple
     central_text: bool
     flat: bool
+    card_graphic: bool = False
 
 
 def observe(frame):
@@ -34,7 +35,13 @@ def observe(frame):
     bands = np.convolve(rows, np.ones(5, dtype=int), mode="same") >= 5
     centers = np.flatnonzero(np.diff(np.r_[False, bands, False]))[::2]
     central = any(height * .17 <= row <= height * .73 for row in centers)
-    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat))
+    foreground = gray > max(70, background + 42)
+    total = int(foreground.sum())
+    center = int(foreground[height//6:height*4//5, width//8:width*7//8].sum())
+    # Logos can contain one large glyph rather than a line of normal-sized text.
+    graphic = (background < 24 and flat and .006 < total / gray.size < .20
+               and center >= total * .97 and np.mean(gray < 32) > .83)
+    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic))
 
 
 def classify(samples, *, boundary, tail, has_faces, readable_text=""):
@@ -43,7 +50,12 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
     if sum(frame.black for frame in samples) * 2 >= len(samples):
         return "BLACK_FRAME", "Most samples contain no picture detail"
     card = [frame for frame in samples if frame.central_text and frame.flat]
-    if len(card) * 5 < len(samples) * 3 or has_faces:
+    if len(card) * 5 < len(samples) * 3:
+        if (boundary or tail) and not has_faces and sum(f.card_graphic for f in samples) * 5 >= len(samples) * 4:
+            return ("END_CREDITS" if tail else "PRODUCTION_LOGO",
+                    "Sustained isolated lettering or logo on a flat, dark background")
+        return "CLEAN_MOVIE_SCENE", "Sampled picture contains scene detail"
+    if has_faces and not all(f.card_graphic or len(f.rows) >= 2 for f in card):
         return "CLEAN_MOVIE_SCENE", "Sampled picture contains scene detail"
     text = readable_text.casefold()
     if re.search(r"subscribe|visit our|www\.|download|sponsored|advertisement|streaming|torrent", text):
@@ -77,3 +89,29 @@ def recognize(frame):
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
+
+# Scan every decoded frame. The high ratio and low luma ceiling leave letterbox
+# bars and shadow detail alone while detecting full-frame blank material.
+BLACK_FILTER = "blackdetect=d=0:pix_th=0.035:pic_th=0.995"
+BLACK_LOG = re.compile(r"black_start:([-\d.eE+]+)\s+black_end:([-\d.eE+]+)")
+
+
+def black_intervals(log, fps, count, *, origin=0):
+    """Convert FFmpeg's half-open intervals to frame ranges on the render clock."""
+    ranges = []
+    for first, last in BLACK_LOG.findall(log):
+        a, b = round((float(first) - origin) * fps), round((float(last) - origin) * fps)
+        a = min(count, max(0, a))
+        if a < count:
+            ranges.append((a, min(count, max(a + 1, b))))
+    return ranges
+
+
+def decoded_black(path, fps, count):
+    from .media import invoke
+    # Append one known white frame to close an interval at the true EOF boundary.
+    data = invoke(["ffmpeg", "-nostdin", "-hide_banner", "-v", "info", "-threads", "2",
+                   "-filter_threads", "2", "-i", str(path), "-map", "0:v:0", "-an", "-sn",
+                   "-vf", f"scale=160:90,tpad=stop=1:color=white,{BLACK_FILTER}",
+                   "-f", "null", "-"], diagnostics=True)
+    return black_intervals(data, fps, count)

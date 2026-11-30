@@ -36,7 +36,7 @@ def tool_path(name: str) -> str:
     return name
 
 
-def invoke(args: list[str], *, binary: bool = False):
+def invoke(args: list[str], *, binary: bool = False, diagnostics: bool = False):
     command = [tool_path(args[0]), *args[1:]]
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     stop = cancellation.get()
@@ -63,7 +63,8 @@ def invoke(args: list[str], *, binary: bool = False):
         error = RuntimeError(message.splitlines()[-1] if message else f"{args[0]} exited with {code}.")
         error.media_details = message
         raise error
-    return stdout if binary else stdout.decode("utf-8", "replace")
+    data = stderr if diagnostics else stdout
+    return data if binary else data.decode("utf-8", "replace")
 
 
 def inspect(path: Path, *, video: bool = True, allow_untimed=False) -> Media:

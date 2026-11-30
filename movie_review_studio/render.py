@@ -15,7 +15,7 @@ from .model import DEFAULT_SOURCE_GAP, Clip, MAX_CLIP_SECONDS, timeline_entries,
 from .model import has_picture_gap
 from .render_clock import RATE, RenderClock, sample_at, verify_output
 
-VERSION = "render-7"
+VERSION = "render-8"
 
 
 @dataclass(frozen=True)
@@ -231,12 +231,12 @@ def insert_branding_audio(clock, audio, path, enabled, folder):
     return output
 
 
-def apply_film_card(movie, video, card, start, frames, preview, folder, output):
+def apply_film_card(movie, video, card, start, frames, preview, folder, output, *, graphic=None):
     from PySide6.QtGui import QImage
-    from .motion import FilmGraphic, picture_insets
+    from .overlay_verify import graphic_for
     from .media import Cancelled, cancellation
 
-    graphic = FilmGraphic(*dimensions(movie, preview), card, picture_insets(movie.path, movie.duration))
+    graphic = graphic or graphic_for(movie, card, dimensions(movie, preview))
     rgba = folder / "film-card.rgba"
     span = float(frames / movie.fps)
     stop = cancellation.get()
@@ -276,13 +276,15 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output):
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
-           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None) -> Path:
+           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False) -> Path:
     preview = destination is None
+    preview_quality = preview or overlay_test
     if has_picture_gap(clips):
         raise ValueError("Fill unresolved picture gaps before rendering.")
-    validate(clips, movie.fps, analysis.frames, final=not preview and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
+    validate(clips, movie.fps, analysis.frames, final=not preview and not overlay_test and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
              min_gap=min_gap, narration_samples=narration_samples)
-    from .production import branding_timing, card_timing
+    from .production import branding_timing, require_card_timing
+    from . import export_footage
     branding, card = branding or {}, card or {}
     brand_start, brand_frames = branding_timing(clips, movie.fps, branding)
     clock = RenderClock(movie.fps, sum(clip.frames for clip in clips), brand_start, brand_frames)
@@ -292,7 +294,22 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     def stage(message):
         diagnostics["stage"] = message
         progress(message)
-    overlay_start, overlay_frames = card_timing(clips, movie.fps, branding, card, bool(voice), narration_offset)
+    graphic = None
+    if overlay_test:
+        overlay_start = round(movie.fps * 2)
+        overlay_frames = min(round(card.get("duration", 10) * movie.fps), clock.frames - 2 * overlay_start)
+    else:
+        overlay_start, overlay_frames = require_card_timing(clips, movie.fps, branding, card, bool(voice), narration_offset)
+    if overlay_frames:
+        stage("Validating the film information graphic…")
+        from .overlay_verify import graphic_for, visible_frame
+        graphic = graphic_for(movie, card, dimensions(movie, preview_quality))
+        visible_frame(graphic, movie.fps, overlay_frames)
+        diagnostics["film_overlay"] = {"start_frame": overlay_start, "frames": overlay_frames}
+    movie = replace(movie, offset=analysis.offset)
+    if not preview:
+        stage("Validating selected source footage…")
+        clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress)
     brand_path = Path(branding["path"]) if brand_frames else None
     poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
     poster = poster if poster and poster.is_file() else None
@@ -311,16 +328,31 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         raise ValueError("Export to a different file from the imported media.")
     if preview and destination.is_file():
         return destination
-    movie = replace(movie, offset=analysis.offset)
     with tempfile.TemporaryDirectory(prefix=".mrs-", dir=destination.parent) as temporary:
         folder = Path(temporary)
+        if overlay_frames and not preview and not overlay_test:
+            stage("Testing film information compositing…")
+            probe_frames = min(overlay_frames, max(3, round(movie.fps)))
+            layout = dimensions(movie, preview_quality)
+            preview_base = folder / "card-probe-base.mp4"
+            preview_card = folder / "card-probe-result.mp4"
+            ffmpeg("-f", "lavfi", "-i", f"color=c=0x767676:s={layout[0]}x{layout[1]}:r={movie.fps}",
+                   "-f", "lavfi", "-i", f"anullsrc=r={RATE}:cl=stereo",
+                   "-t", seconds((probe_frames + 2) / movie.fps), "-c:v", "libx264",
+                   "-preset", "ultrafast", "-threads", "2", "-c:a", "aac", str(preview_base))
+            apply_film_card(movie, preview_base, card, 1, probe_frames, preview_quality, folder, preview_card,
+                            graphic=graphic)
+            from .overlay_verify import verify_composited
+            verify_composited(preview_base, preview_card, layout, movie.fps, 1, probe_frames, graphic)
+            preview_base.unlink()
+            preview_card.unlink()
         listing = []
         previous_us = 0
         brand_added = 0
         for index, entry in enumerate(entries, 1):
             if brand_frames and entry.position == brand_start:
                 stage("Preparing branding intro…")
-                render_branding(movie, brand_path, brand_frames, preview, folder / "branding.mp4")
+                render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4")
                 brand_added = brand_frames
                 end_us = round((entry.position + brand_added) * 1_000_000 / movie.fps)
                 listing.extend(("file 'branding.mp4'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
@@ -334,7 +366,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             if preview and cached.is_file():
                 shutil.copyfile(cached, part)
             else:
-                render_clip(movie, clip, part, preview, fade=fade)
+                render_clip(movie, clip, part, preview_quality, fade=fade)
                 if preview:
                     pending = folder / "chunk.mp4"
                     shutil.copyfile(part, pending)
@@ -343,7 +375,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             listing.extend((f"file '{name}'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
             previous_us = end_us
         if brand_frames and not brand_added:
-            render_branding(movie, brand_path, brand_frames, preview, folder / "branding.mp4")
+            render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4")
             listing.extend(("file 'branding.mp4'", f"duration {seconds(brand_frames / movie.fps)}"))
         concat = folder / "clips.ffconcat"
         concat.write_text("\n".join(listing) + "\n", encoding="ascii")
@@ -370,7 +402,12 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         if overlay_frames:
             stage("Animating the film information graphic…")
             output = folder / "film-info.mp4"
-            apply_film_card(movie, intermediate, card, overlay_start, overlay_frames, preview, folder, output)
+            apply_film_card(movie, intermediate, card, overlay_start, overlay_frames, preview_quality, folder, output,
+                            graphic=graphic)
+            from .overlay_verify import verify_composited
+            diagnostics["film_overlay"].update(verify_composited(
+                intermediate, output, dimensions(movie, preview_quality), movie.fps,
+                overlay_start, overlay_frames, graphic))
             intermediate = output
         if identities != [identity(path) if path else None for path in assets]:
             raise ValueError("An imported file changed during rendering. Import the media again.")
@@ -391,6 +428,10 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                        "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
                 intermediate = output
                 verify_output(intermediate, clock, diagnostics)
+        if not preview:
+            stage("Scanning the decoded MP4 for black footage…")
+            export_footage.verify_black(intermediate, clock,
+                                        fade_ending and clips[-1].role == "Ending", diagnostics)
         stage("Finishing output…")
         intermediate.replace(destination)
     return destination
