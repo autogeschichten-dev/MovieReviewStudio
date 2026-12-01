@@ -122,6 +122,10 @@ def subject_anchor(path):
                  for axis, length in ((x, picture.width()), (y, picture.height())))
 
 
+def approved_image(asset):
+    return asset.get("status") in APPROVED and bool((asset.get("note") or "").strip())
+
+
 def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None, timed=()):
     from .image_research import asset_eligible, relevance
 
@@ -176,11 +180,11 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
     suppressed = set(config.get("excluded_images", ()))
     occupied = set(pinned.values())
     for image in config.get("assets", []):
-        if (image.get("path") in suppressed or image.get("status") not in APPROVED or not Path(image.get("path", "")).is_file()
+        if (image.get("path") in suppressed or not approved_image(image) or not Path(image.get("path", "")).is_file()
                 or not asset_eligible(image, film)):
             continue
         researched = bool(image.get("category"))
-        if researched and (not image.get("note") or not timed):
+        if researched and not timed:
             continue
         signature = image.get("signature")
         if signature is not None and any((signature ^ prior).bit_count() <= 8 for prior in seen):

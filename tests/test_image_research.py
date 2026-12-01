@@ -53,6 +53,9 @@ class ImageResearchTests(TestCase):
                                     research.Query("stills", ""), FILM)
             asset.update(path=str(image), status="authorized", note="Fixture license.")
             config = dict(enabled=True, movie_rights="authorized", assets=[asset])
+            without_note = dict(config, assets=[dict(asset, note="")])
+            self.assertFalse(editorial.plan(clips, Fraction(5), {}, without_note, (), 5, film=FILM,
+                                            timed=[(50, 75, "Hirayama sweeps.")])[0])
             timed = [(50, 75, "Hirayama sweeps."), (75, 100, "Wim Wenders frames the scene.")]
             stills, stats = editorial.plan(clips, Fraction(5), {}, config, (), 5, film=FILM, timed=timed, strict=True)
             self.assertEqual(stills[0].position, 50)

@@ -159,7 +159,7 @@ class FullProductionExport(TestCase):
                     chart = np.repeat(np.repeat(random.integers(65, 220, (9, 16, 3), dtype=np.uint8), 60, axis=0), 60, axis=1)
                     self.assertTrue(cv2.imwrite(str(path), chart))
                     assets.append(dict(path=str(path), signature=editorial.image_signature(path),
-                                       status="authorized", description="A synthetic test color chart",
+                                       status="authorized", note="Generated for test.", description="A synthetic test color chart",
                                        section="Manual narration match", start=0, end=1030))
                 visual = dict(enabled=True, coverage=20, movie_rights="authorized", assets=assets)
             diagnostics = {}

@@ -2206,21 +2206,21 @@ class Studio(QMainWindow):
 
     def generate(self):
         self.require_movie()
+        if self.adaptive_duration() and any(self.voice_parts) and not self.voice_recording:
+            self.measure_voice(self.generate)
+            return
         locked = [clip for clip in self.clips if clip.locked and not clip.highlight]
         if self.clips and QMessageBox.question(
             self, "Regenerate montage", "Replace the current timeline with a new selection?"
         ) != QMessageBox.StandardButton.Yes:
             return
         if (not self.visual.get("enabled") and self.visual.get("movie_rights") in editorial.APPROVED
-                and any(asset.get("status") in editorial.APPROVED for asset in self.visual.get("assets", ()))):
+                and any(editorial.approved_image(asset) for asset in self.visual.get("assets", ()))):
             self.record_edit()
             self.visual = dict(self.visual, enabled=True)
         target = self.target.value()
         min_gap = self.source_gap.value()
         adapt = bool(self.adaptive_duration() and self.voice_recording)
-        if self.adaptive_duration() and any(self.voice_parts) and not self.voice_recording:
-            self.measure_voice(self.generate)
-            return
         if adapt and self.script:
             raise ValueError("Use AI Director or Merge & Synchronize to retain commentary-linked footage.")
         self.tabs.setCurrentIndex(1)
@@ -2550,7 +2550,7 @@ class Studio(QMainWindow):
     def replace_clip(self):
         if image := self.image_at_row(self.selected_row()):
             from PySide6.QtWidgets import QInputDialog
-            candidates = [asset for asset in self.visual.get("assets", ()) if asset.get("status") in editorial.APPROVED
+            candidates = [asset for asset in self.visual.get("assets", ()) if editorial.approved_image(asset)
                           and asset.get("path") not in {still.path for still in self.image_slots}]
             if not candidates:
                 raise ValueError("Approve more images in Visual Editor before replacing this image.")

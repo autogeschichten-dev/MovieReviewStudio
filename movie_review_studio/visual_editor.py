@@ -72,7 +72,7 @@ def open_visual_editor(studio, *, research_now=False):
         listing.clear()
         signatures = set()
         for asset in assets:
-            if (asset.get("status") in editorial.APPROVED and asset.get("note")
+            if (editorial.approved_image(asset)
                     and image_research.asset_eligible(asset, film) and Path(asset.get("path", "")).is_file()):
                 signatures.add(asset.get("signature", asset["path"]))
         count = len(signatures)
