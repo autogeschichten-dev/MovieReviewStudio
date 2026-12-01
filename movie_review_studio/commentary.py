@@ -27,9 +27,8 @@ def read_document(path):
         return "\n".join("".join((node.text or "") if node.tag == prefix + "t" else values.get(node.tag, "")
                                  for node in paragraph.iter()) for paragraph in root.findall(".//w:p", ns))
     data = path.read_bytes()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16")
-    return data.decode("utf-8-sig")
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def words(text):

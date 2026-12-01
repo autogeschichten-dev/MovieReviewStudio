@@ -84,7 +84,7 @@ class VisualEditorTests(TestCase):
         studio.film_card.update(title="The Straight Story", year="1999")
         text = "Émilie visits the countryside.\n\nShe goes home."
         txt, docx = self.root / "notepad.txt", self.root / "word.docx"
-        txt.write_text(text, encoding="utf-16")
+        txt.write_bytes(text.replace("\n", "\r\n").encode("utf-16"))
         write_word(docx, "Émilie visits the countryside.")
         sent = []
 
