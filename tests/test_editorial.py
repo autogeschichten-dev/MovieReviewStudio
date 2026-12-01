@@ -45,6 +45,19 @@ class EditorialTests(TestCase):
         self.assertGreater(sum(c.frames for c in recovered), sum(c.frames for c in chosen))
         self.assertEqual([c for c in recovered if c in chosen], chosen)
 
+    def test_display_lettering_on_textured_matte_and_normal_subtitles(self):
+        background = np.random.default_rng(20).integers(10, 42, (180, 320, 3), dtype=np.uint8)
+        matte = background.copy()
+        cv2.putText(matte, "ECHO", (26, 115), cv2.FONT_HERSHEY_DUPLEX, 1.8, (235, 235, 235),
+                    3, cv2.LINE_AA)
+        subtitle = background.copy()
+        cv2.putText(subtitle, "A normal subtitle.", (87, 165), cv2.FONT_HERSHEY_SIMPLEX,
+                    .47, (235, 235, 235), 1, cv2.LINE_AA)
+        for picture, expected in ((matte, "TITLE_CARD"), (subtitle, "CLEAN_MOVIE_SCENE")):
+            result, _ = footage.classify([footage.observe(picture)] * 6, boundary=False, tail=False,
+                                         has_faces=False)
+            self.assertEqual(result, expected)
+
     def test_insufficient_image_rights_and_coverage_block_export_plan(self):
         clips = [cut(i) for i in range(0, 100, 10)]
         with self.assertRaisesRegex(ValueError, "Document permission"):

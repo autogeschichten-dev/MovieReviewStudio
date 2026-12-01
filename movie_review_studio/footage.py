@@ -17,6 +17,7 @@ class Evidence:
     flat: bool
     card_graphic: bool = False
     test_bars: bool = False
+    display_lettering: bool = False
 
 
 def observe(frame):
@@ -30,9 +31,14 @@ def observe(frame):
     mask = (gray > max(115, background + 55)).astype(np.uint8)
     _, _, components, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     rows = np.zeros(height, dtype=int)
+    display_glyphs = []
     for x, y, w, h, area in components[1:]:
         if 2 <= w <= 29 and 4 <= h <= 23 and 6 <= area <= 320 and width * .08 <= x <= width * .90:
             rows[min(height - 1, y + h // 2)] += 1
+        if (width * .035 <= x + w / 2 <= width * .95 and height * .18 <= y + h / 2 <= height * .83
+                and height * .045 <= h <= height * .45 and width * .009 <= w <= width * .23
+                and .15 <= area / (w * h) <= .86 and .19 <= w / h <= 1.8):
+            display_glyphs.append((w, h, area))
     bands = np.convolve(rows, np.ones(5, dtype=int), mode="same") >= 5
     centers = np.flatnonzero(np.diff(np.r_[False, bands, False]))[::2]
     central = any(height * .17 <= row <= height * .73 for row in centers)
@@ -42,6 +48,12 @@ def observe(frame):
     # Logos can contain one large glyph rather than a line of normal-sized text.
     graphic = (background < 24 and flat and .006 < total / gray.size < .20
                and center >= total * .97 and np.mean(gray < 32) > .83)
+    # Large display lettering may have only three glyphs and can be animated
+    # over a grainy, colored matte. Ordinary bottom-aligned subtitles do not qualify.
+    display = (flat and background < 53 and np.mean(gray <= 92) >= .81
+               and sum(item[2] for item in display_glyphs) >= gray.size * .003
+               and len(display_glyphs) >= 3
+               and any(item[1] >= height * .095 for item in display_glyphs))
     # A test pattern has sustained flat color across nearly the full upper field,
     # with several sharp, vertically aligned color changes across the width.
     active = frame[height // 7:height * 3 // 5:max(1, height // 18), width // 14:-width // 14].astype(np.int16)
@@ -50,7 +62,7 @@ def observe(frame):
     bars = (5 <= int(np.count_nonzero(transitions)) <= 14
             and np.median(np.max(np.abs(active - row), axis=2)) < 7
             and np.mean(np.ptp(row, axis=1) > 100) > .45)
-    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic), bool(bars))
+    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic), bool(bars), bool(display))
 
 
 def classify(samples, *, boundary, tail, has_faces, readable_text=""):
@@ -60,6 +72,12 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
         return "BLACK_FRAME", "Most samples contain no picture detail"
     if sum(frame.test_bars for frame in samples) * 5 >= len(samples) * 4:
         return "TEST_PATTERN", "Sustained technical color bars"
+    if not has_faces and sum(frame.display_lettering for frame in samples) >= max(2, (len(samples) + 2) // 3):
+        if tail:
+            return "END_CREDITS", "High-contrast display lettering over a dark matte"
+        if boundary:
+            return "PRODUCTION_LOGO", "Isolated display lettering over an introductory matte"
+        return "TITLE_CARD", "Persistent display lettering over a dark, textured matte"
     card = [frame for frame in samples if frame.central_text and frame.flat]
     if len(card) * 5 < len(samples) * 3:
         if (boundary or tail) and not has_faces and sum(f.card_graphic for f in samples) * 5 >= len(samples) * 4:

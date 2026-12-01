@@ -19,8 +19,8 @@ permissions:
 env:
   ZIP_NAME: MovieReviewStudio-Windows-x64.zip
   RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
-  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
+  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-editorial' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
+  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-editorial' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
 
 jobs:
   build:
@@ -73,7 +73,7 @@ jobs:
             $tag = 'stage3-windows-v3.2.1'
             $checksum = '3bf1a7dd79228ba7288f60a108a79a80e83b5745ec197055fca11843b152cb72'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-editorial') {
             $tag = 'stage3-windows-v3.4.10'
             $checksum = '4ac7a62fac68e6e45021bc51836258a21384305a54bcc43b4359f72baf84e64f'
           }
@@ -107,7 +107,7 @@ jobs:
               throw 'The Windows FFmpeg build is missing the MP3 encoder.'
             }
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-editorial' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
             throw 'The bundled FFmpeg build is missing the NVIDIA encoder.'
           }
           function Invoke-RegressionTests([string]$pattern) {
@@ -127,11 +127,11 @@ jobs:
               exit $result
             }
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-editorial') {
             Invoke-RegressionTests 'test_production.py'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0') { $env:MRS_LONG_RENDER = '1' }
-          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.8.0') { $env:MRS_LONG_EDITORIAL = '1' }
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-editorial') { $env:MRS_LONG_RENDER = '1' }
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.8.0-editorial') { $env:MRS_LONG_EDITORIAL = '1' }
           Invoke-RegressionTests 'test*.py'
 
       - name: Smoke test the dependency-installing Windows launcher
@@ -258,7 +258,7 @@ jobs:
             title="Movie Review Studio V3.7.0 — Production Stability"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.7.1-hotfix" ]]; then
             title="Movie Review Studio V3.7.1 — Black Footage and Overlay Hotfix"
-          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.8.0" ]]; then
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.8.0-editorial" ]]; then
             title="Movie Review Studio V3.8.0 — Non-Linear Visual Editor"
           fi
           gh release create "$RELEASE_TAG" "$ZIP_NAME" \

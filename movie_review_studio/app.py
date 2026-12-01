@@ -3041,6 +3041,14 @@ class Studio(QMainWindow):
                                    if candidate.start <= start < end <= candidate.end), None)
                     if parent:
                         clip = adaptive.resized(movie, analysis, parent, start, end, self.cache)
+                    elif any(start < row["end"] and row["start"] < end for row in analysis.rejected):
+                        # Old projects may reference footage removed by a newer screening pass.
+                        # Retain its edit and source identity so it can be replaced in the editor.
+                        from bisect import bisect_right
+                        from .model import Clip
+                        rejected = Clip(start, end, 0, (), (), (), shot=bisect_right(analysis.shot_starts, start))
+                        if 0 <= start < end <= analysis.frames and end - start <= 5 * movie.fps:
+                            clip = fingerprint_highlight(movie, analysis, start, end, cache=self.cache, candidate=rejected)
                 if clip is None:
                     raise ValueError("A saved clip is missing from the source analysis.")
                 clips.append(replace(clip, original=bool(item[3]) if len(item) > 3 else False,

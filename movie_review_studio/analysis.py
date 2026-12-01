@@ -18,7 +18,7 @@ from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlig
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-9"
+VERSION = "analysis-10"
 THUMBNAIL_VERSION = "analysis-6"
 
 
