@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 from traceback import format_exc
 from unittest import TestCase, skipUnless
@@ -198,16 +197,11 @@ class VisualEditorTests(TestCase):
         paragraphs = [" ".join([sentence] * 4) for sentence in (
             "Richard Farnsworth sits by the window.", "Richard Farnsworth watches the morning light.",
             "Richard Farnsworth remembers the open road.")]
+        speech = Path(__file__).with_name("fixtures") / "narration"
         parts = []
-        for index, text in enumerate(paragraphs):
-            path = root / f"part-{index}.wav"
-            if os.name == "nt":
-                code = ("Add-Type -AssemblyName System.Speech; "
-                        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                        f"$s.SetOutputToWaveFile('{path}'); $s.Speak('{text}'); $s.Dispose()")
-                subprocess.run(["powershell", "-NoProfile", "-Command", code], check=True)
-            else:
-                ffmpeg("-f", "lavfi", "-i", f"flite=text='{text}':voice=slt", str(path))
+        for index in range(1, 4):
+            path = root / f"part-{index}.mp3"
+            shutil.copyfile(speech / path.name, path)
             parts.append(path)
         txt, docx = root / "commentary.txt", root / "commentary.docx"
         original = " ".join(paragraphs)
@@ -244,7 +238,9 @@ class VisualEditorTests(TestCase):
             path = root / "project.mrs.json"
             studio.write_project(path)
             open_path(path, studio.open_project)
-            self.assertEqual(studio.visual["assets"][0], dict(approved, path=str(cached)))
+            recovered = studio.visual["assets"][0]
+            self.assertTrue(Path(recovered["path"]).samefile(cached), recovered)
+            self.assertEqual(dict(recovered, path=approved["path"]), approved)
 
             def generate(dialog):
                 self.assertTrue(any("1 approved records · 1 distinct eligible local images" in label.text()
