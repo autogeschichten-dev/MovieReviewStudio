@@ -882,16 +882,19 @@ class Studio(QMainWindow):
     def image_coverage_message(self):
         frames = self.timeline.total
         coverage = sum(image.frames for image in self.image_slots) * 100 / frames if frames else 0
-        message = f"{len(self.image_slots)} images scheduled · {coverage:.1f}% screen coverage."
+        seconds = sum(image.frames for image in self.image_slots) / self.movie.fps if self.movie else 0
+        message = f"{len(self.image_slots)} images scheduled · {float(seconds):.1f} s · {coverage:.1f}% screen coverage."
         if coverage < 19:
             message += " Export can continue with movie footage. Add approved images and timed narration in Visual Editor to approach the target."
         return message
 
     def auto_place_images(self):
-        if self.visual.get("movie_rights") not in editorial.APPROVED:
-            raise ValueError("Document movie reuse rights in Visual Editor before placing images.")
         if not self.clips:
-            raise ValueError("Generate a Fast Montage before placing images.")
+            raise ValueError("Generate a montage before placing images.")
+        if not any(editorial.approved_image(asset) for asset in self.visual.get("assets", ())):
+            raise ValueError("Approve images with a documented usage basis in Visual Editor first.")
+        if not self.voice_sync_valid():
+            raise ValueError("Merge & Synchronize narration before placing images.")
         if not self.visual.get("enabled"):
             self.record_edit()
             self.visual = dict(self.visual, enabled=True)
@@ -907,11 +910,25 @@ class Studio(QMainWindow):
                 self.refresh()
                 self.statusBar().showMessage(self.image_coverage_message())
 
-            self.background("Finding narration timestamps for approved images…",
-                            lambda progress: narration.transcript(recording, parts, self.voice_captions,
-                                                                  self.cache, progress), ready,
-                            on_error=lambda _: self.statusBar().showMessage(
-                                "Narration timing unavailable. Import timed SRT or VTT in Visual Editor."))
+            from . import commentary
+            source = self.visual.get("commentary_input", {})
+            text = source.get("text", ())
+
+            def work(progress):
+                timed = commentary.caption_parts(text, recording) if source.get("timed") else ()
+                return commentary.timing(recording, parts, () if timed else text, timed,
+                                         self.voice_captions, self.cache, progress)
+
+            def apply(result):
+                cues, unmatched = result
+                if not cues:
+                    self.error("No commentary sentences could be aligned. Edit their timestamps in Visual Editor.")
+                    return
+                commentary.write_captions(self.cache, cues)
+                ready(cues)
+                self.visual["image_narration"]["unmatched"] = unmatched
+
+            self.background("Finding narration timestamps for approved images…", work, apply, on_error=self.error)
             return
         self.invalidate_preview()
         self.refresh()
@@ -945,7 +962,7 @@ class Studio(QMainWindow):
         self.statusBar().showMessage(self.image_coverage_message())
 
     def editorial_order(self, clips, movie, analysis, gap, script=()):
-        if not self.visual.get("enabled") or self.visual.get("movie_rights") not in editorial.APPROVED:
+        if not self.visual.get("enabled"):
             return clips
         order = editorial.reorder(clips, movie.fps, analysis.frames, gap, sections=script)
         validate(order, movie.fps, analysis.frames, has_audio=movie.has_audio, min_gap=gap)
@@ -2349,7 +2366,7 @@ class Studio(QMainWindow):
             self, "Regenerate montage", "Replace the current timeline with a new selection?"
         ) != QMessageBox.StandardButton.Yes:
             return
-        if (not self.visual.get("enabled") and self.visual.get("movie_rights") in editorial.APPROVED
+        if (not self.visual.get("enabled")
                 and any(editorial.approved_image(asset) for asset in self.visual.get("assets", ()))):
             self.record_edit()
             self.visual = dict(self.visual, enabled=True)
@@ -3434,6 +3451,8 @@ class Studio(QMainWindow):
              manager, parts, self.voice_recording) = result
             self.project_path = Path(path)
             self.visual = payload.get("visual", {})
+            if "assets" in self.visual:
+                self.visual["assets"] = [editorial.normalize_rights(asset) for asset in self.visual["assets"]]
             self.movie_range = payload.get("movie_range")
             self.branding = payload.get("branding", {})
             self.film_card = dict(production.CARD_DEFAULTS, **payload.get("film_card", {}))

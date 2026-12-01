@@ -237,3 +237,11 @@ Import checks the video frame timestamps. CFR media stays on its original path. 
 - Use **Branding Intro** on Import to add your own MP4, MOV, or WebM. The editor inserts it after the opening, can keep its sound, and can remember the path for future projects. Use **Relink** if you move the file.
 - Use **Film Information Manager** to enter metadata and choose a poster. An optional OMDb key enables title and year search. The graphic appears over the film 20 seconds after narration starts by default, displays for eight seconds, and adds no running time.
 - In **Adaptive to Narration**, the final running time is the merged narration plus native-audio sections and the enabled branding intro, rounded to the export frame clock.
+
+In Visual Editor, import a complete TXT, DOCX, SRT or VTT file, or confirm the order of three
+commentary files. You can also paste commentary. **Generate Narration Timing** runs English
+faster-whisper base.en on the CPU using the imported audio. It uses a local model when available
+and may need internet access to download the model on first use. Review and edit the resulting
+start/end seconds, then click OK to apply timing and place relevant approved images. Unmatched
+commentary remains available for manual timing. Private editing can use a project with unresolved
+movie rights. Publication export from Visual Editor still requires documenting the usage basis.

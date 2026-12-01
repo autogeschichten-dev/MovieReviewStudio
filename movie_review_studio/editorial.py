@@ -126,6 +126,12 @@ def approved_image(asset):
     return asset.get("status") in APPROVED and bool((asset.get("note") or "").strip())
 
 
+def normalize_rights(asset):
+    if approved_image(asset) and asset.get("license") == "Rights holder authorization required":
+        return dict(asset, license="See documented usage basis")
+    return dict(asset)
+
+
 def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None, timed=()):
     from .image_research import asset_eligible, relevance
 
@@ -140,10 +146,8 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
              "target_image_frames": target, "duplicates_rejected": 0}
     if not config.get("enabled") or not total:
         return (), stats
-    if config.get("movie_rights") not in APPROVED:
-        if strict:
-            raise ValueError("Document permission or a copyright-exception basis for the movie in Visual Editor.")
-        return (), stats
+    if strict and config.get("movie_rights") not in APPROVED:
+        raise ValueError("Document permission or a copyright-exception basis for the movie in Visual Editor.")
     by_range = {(a, b): section for section in sections for a, b, _ in section.evidence}
     by_id = {section.id: section for section in sections}
     opportunities = []

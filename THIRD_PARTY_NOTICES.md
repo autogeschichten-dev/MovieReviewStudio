@@ -11,3 +11,7 @@ The multi-part narration package also includes LAME 3.100 for MP3 encoding. LAME
 The VFR normalization build includes NVIDIA Video Codec interface headers. The pinned header source and license are in `FFmpeg-Source/nv-codec-headers.zip`. Encoding uses the installed NVIDIA driver when available.
 
 The UNSPOKEN film information overlay bundles Cormorant Garamond and Inter under the SIL Open Font License 1.1. The complete notices are included with the fonts in `movie_review_studio/assets/fonts`.
+
+Narration timing uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and its
+[base.en model conversion](https://huggingface.co/Systran/faster-whisper-base.en),
+derived from [OpenAI Whisper](https://github.com/openai/whisper) under the MIT License.

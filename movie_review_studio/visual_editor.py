@@ -6,10 +6,10 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListView, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout,
+                               QLineEdit, QPlainTextEdit, QListView, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout,
                                QAbstractItemView)
 
-from . import editorial, image_providers, image_research, narration
+from . import editorial, image_providers, image_research, narration, commentary
 from . import credentials
 from .media import identity
 
@@ -31,9 +31,10 @@ def open_visual_editor(studio, *, research_now=False):
     layout.addLayout(form)
     config = studio.visual
     rejected_urls = set(config.get("rejected_image_urls", ()))
-    assets = [dict(row) for row in config.get("assets", [])]
+    assets = [editorial.normalize_rights(row) for row in config.get("assets", [])]
     film = studio.film_card.copy()
     image_narration = config.get("image_narration", {}).copy()
+    commentary_input = config.get("commentary_input", {}).copy()
     identity_label = QLabel(" · ".join(film[key] for key in ("title", "original_title", "year", "imdb_id", "tmdb_id")
                                        if film.get(key)) or "Confirm the film in Film Information Manager.")
     identity_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -60,7 +61,12 @@ def open_visual_editor(studio, *, research_now=False):
         form.addRow(f"{name.title()} rights", field)
         form.addRow("Documentation", note)
         rights[name] = field, note
-    form.addRow(QLabel("Strict source and decoded-output cleaning is active."))
+    warning = QLabel("Movie rights are unresolved. Private planning is available. Publication export requires documentation.")
+    warning.setWordWrap(True)
+    movie_rights = rights["movie"][0]
+    movie_rights.currentTextChanged.connect(lambda value: warning.setVisible(value not in editorial.APPROVED))
+    warning.setVisible(movie_rights.currentText() not in editorial.APPROVED)
+    form.addRow(warning)
     listing = QListWidget()
     listing.setIconSize(QSize(94, 54))
     layout.addWidget(listing, 1)
@@ -149,6 +155,7 @@ def open_visual_editor(studio, *, research_now=False):
             raise ValueError("Describe the image so it can be matched to narration.")
         if row["status"] in editorial.APPROVED and not row["note"]:
             raise ValueError("Record the basis for approving this image.")
+        row = editorial.normalize_rights(row)
         if index < 0:
             assets.append(row)
         else:
@@ -169,36 +176,115 @@ def open_visual_editor(studio, *, research_now=False):
             copyfile(source, cached)
         edit(index, dict(path=str(cached), signature=signature, description=source.stem, status="unknown"))
 
-    def load_narration(import_text=False):
-        if not studio.voice_recording or not studio.voice_sync_valid():
-            raise ValueError("Merge & Synchronize the narration before adding image timing.")
-        recording = studio.voice_recording
-        captions = studio.voice_captions
-        if import_text:
-            path, _ = QFileDialog.getOpenFileName(dialog, "Import timed narration text", "",
-                                                  "Timed narration (*.srt *.vtt)")
-            if not path:
+    def refresh_narration():
+        cues = image_narration.get("cues", ())
+        pending = image_narration.get("unmatched", ())
+        duration = studio.voice_recording.duration if studio.voice_recording else 0
+        covered = sum(row["end"] - row["start"] for row in cues)
+        sources = commentary_input.get("names", ())
+        narration_status.setText(
+            f"{' · '.join(sources) or 'No commentary document'} · {duration:.1f} s narration\n"
+            f"{len(cues)} timed entries · {covered:.1f} s covered · {len(pending)} sentences need timing")
+        timing_preview.setPlainText("\n".join(
+            f"{row['start']:.3f} | {row['end']:.3f} | {row['text']}" for row in cues)
+            + ("\n" if cues and pending else "")
+            + "\n".join(f" |  | {sentence}" for sentence in pending))
+
+    def import_commentary():
+        paths, _ = QFileDialog.getOpenFileNames(dialog, "Import commentary in narration part order", "",
+            "Commentary (*.txt *.docx *.srt *.vtt)")
+        if not paths:
+            return
+        if len(paths) not in (1, 3):
+            raise ValueError("Choose one complete commentary or three parts in narration order.")
+        if len(paths) == 3:
+            numbered = QDialog(dialog)
+            numbered.setWindowTitle("Confirm commentary part order")
+            fields = QFormLayout(numbered)
+            selections = []
+            for index in range(3):
+                menu = QComboBox()
+                menu.addItems(paths)
+                menu.setCurrentIndex(index)
+                fields.addRow(f"Part {index + 1:02}", menu)
+                selections.append(menu)
+            confirm = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            confirm.accepted.connect(numbered.accept)
+            confirm.rejected.connect(numbered.reject)
+            fields.addRow(confirm)
+            if numbered.exec() != QDialog.DialogCode.Accepted:
                 return
-            captions = Path(path)
+            paths = [menu.currentText() for menu in selections]
+            if len(set(paths)) != 3:
+                raise ValueError("Choose a different commentary file for each part.")
+        sources = [Path(path) for path in paths]
+        timed = [path.suffix.lower() in {".srt", ".vtt"} for path in sources]
+        if any(timed) and not all(timed):
+            raise ValueError("Choose either timed captions or commentary documents for every part.")
+        try:
+            text = [commentary.read_document(path) for path in sources]
+        except Exception as error:
+            raise ValueError(f"Could not read commentary: {error}") from error
+        if not all(item.strip() for item in text):
+            raise ValueError("One of the commentary documents is empty.")
+        commentary_input.update(names=[path.name for path in sources], text=text, timed=all(timed))
+        image_narration.clear()
+        refresh_narration()
+
+    def paste_commentary():
+        text, accepted = QInputDialog.getMultiLineText(dialog, "Paste Commentary Text", "Complete commentary")
+        if accepted and text.strip():
+            commentary_input.update(names=["Pasted commentary"], text=[text], timed=False)
+            image_narration.clear()
+            refresh_narration()
+
+    def load_narration():
+        if not studio.voice_recording or not studio.voice_sync_valid():
+            raise ValueError("Merge & Synchronize the narration before generating timing.")
+        recording = studio.voice_recording
         parts = tuple(part for part in studio.voice_parts if part)
+        generate_timing.setEnabled(False)
 
-        def ready(cues):
-            if not cues:
-                raise ValueError("Narration timing is unavailable. Import timed SRT or VTT narration text.")
-            image_narration.update(recording=str(recording.path), cues=cues)
-            narration_status.setText(f"{len(cues)} timed narration cues")
+        def ready(result):
+            cues, unmatched = result
+            image_narration.update(recording=str(recording.path), cues=cues, unmatched=unmatched)
+            if cues:
+                enabled.setChecked(True)
+            generate_timing.setEnabled(True)
+            refresh_narration()
+            activity.setText("Timing ready. Click OK to apply and automatically place matching approved images."
+                             if cues else "No sentences could be aligned. Enter verified times in the preview.")
 
-        studio.background("Finding narration timing…",
-                          lambda progress: narration.transcript(recording, parts, captions, studio.cache, progress),
-                          ready)
+        def failed(error):
+            generate_timing.setEnabled(True)
+            activity.setText(str(error))
 
-    cues = studio.image_cues()
-    narration_status = QLabel(f"{len(cues)} timed narration cues" if cues else "Add speech timing for researched images.")
+        def work(progress):
+            text = commentary_input.get("text", ())
+            return commentary.timing(recording, parts, () if commentary_input.get("timed") else text,
+                                     commentary.caption_parts(text, recording) if commentary_input.get("timed") else (),
+                                     studio.voice_captions, studio.cache, progress)
+
+        studio.background("Generating local narration timing…", work, ready, on_error=failed)
+
+    narration_status = QLabel()
+    narration_status.setTextFormat(Qt.TextFormat.PlainText)
+    narration_status.setWordWrap(True)
     form.addRow(narration_status)
     narration_row = QHBoxLayout()
-    narration_row.addWidget(studio.button("Transcribe narration", load_narration))
-    narration_row.addWidget(studio.button("Import timed narration text…", lambda: load_narration(True)))
+    narration_row.addWidget(studio.button("Import Commentary TXT / DOCX", import_commentary))
+    narration_row.addWidget(studio.button("Paste Commentary Text", paste_commentary))
+    generate_timing = studio.button("Generate Narration Timing", load_narration)
+    narration_row.addWidget(generate_timing)
     form.addRow(narration_row)
+    timing_preview = QPlainTextEdit()
+    timing_preview.setMaximumHeight(95)
+    timing_preview.setPlaceholderText("Start seconds | End seconds | Commentary. Leave both times blank for untimed text.")
+    timing_preview.setToolTip(timing_preview.placeholderText())
+    form.addRow(timing_preview)
+    if not image_narration.get("cues") and studio.image_cues():
+        image_narration.update(recording=str(studio.voice_recording.path), cues=studio.image_cues())
+    refresh_narration()
 
     activity = QLabel()
     activity.setWordWrap(True)
@@ -342,7 +428,7 @@ def open_visual_editor(studio, *, research_now=False):
                     except (ValueError, OSError) as error:
                         errors.append(str(error))
                         continue
-                    downloaded.append(dict(data, status=choice, note=note.strip()))
+                    downloaded.append(editorial.normalize_rights(dict(data, status=choice, note=note.strip())))
                 return downloaded, errors
 
             def completed(result):
@@ -402,16 +488,24 @@ def open_visual_editor(studio, *, research_now=False):
         return
     result = dict(config, enabled=enabled.isChecked(), coverage=coverage.value(), assets=assets,
                   rejected_image_urls=sorted(rejected_urls),
-                  automatic_research=automatic.isChecked(), image_narration=image_narration)
+                  automatic_research=automatic.isChecked(), image_narration=image_narration,
+                  commentary_input=commentary_input)
     for name, (status, note) in rights.items():
         result[f"{name}_rights"] = status.currentText()
         result[f"{name}_note"] = note.text().strip()
         if status.currentText() in editorial.APPROVED and not note.text().strip():
             raise ValueError(f"Document the approval basis for the {name}.")
-    if result["enabled"] and result["movie_rights"] not in editorial.APPROVED:
-        raise ValueError("Record movie permission or a documented exception before enabling this mode.")
+    if timing_preview.document().isModified():
+        cues, unmatched = commentary.read_preview(timing_preview.toPlainText(), studio.voice_recording)
+        image_narration.update(recording=str(studio.voice_recording.path), cues=cues, unmatched=unmatched)
+    if image_narration.get("cues"):
+        commentary.write_captions(studio.cache, image_narration["cues"])
     studio.record_edit()
     studio.visual = result
     studio.regenerate_visual(record=False)
-    if studio.visual.get("enabled") and studio.clips and studio.voice_sync_valid():
-        studio.auto_place_images()
+    if (studio.visual.get("enabled") and studio.clips and studio.voice_sync_valid()
+            and any(editorial.approved_image(asset) for asset in assets)):
+        if studio.image_cues():
+            studio.auto_place_images()
+        else:
+            studio.statusBar().showMessage("Approved images are ready. Generate Narration Timing in Visual Editor to place them.")
