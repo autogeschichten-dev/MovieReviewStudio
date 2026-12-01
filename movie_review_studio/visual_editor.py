@@ -2,16 +2,18 @@
 from pathlib import Path
 from shutil import copyfile
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QSpinBox, QVBoxLayout)
+                               QLineEdit, QListWidget, QListWidgetItem, QSpinBox, QVBoxLayout)
 
-from . import editorial
+from . import editorial, image_providers, image_research, narration
+from .ai_settings import settings as ai_settings
 from .media import identity
 
 
-def open_visual_editor(studio):
+def open_visual_editor(studio, *, research_now=False):
     dialog = QDialog(studio)
     dialog.setWindowTitle("Visual Editor")
     dialog.resize(680, 530)
@@ -20,6 +22,13 @@ def open_visual_editor(studio):
     layout.addLayout(form)
     config = studio.visual
     assets = [dict(row) for row in config.get("assets", [])]
+    film = studio.film_card.copy()
+    image_narration = config.get("image_narration", {}).copy()
+    identity_label = QLabel(" · ".join(film[key] for key in ("title", "original_title", "year", "imdb_id", "tmdb_id")
+                                       if film.get(key)) or "Confirm the film in Film Information Manager.")
+    identity_label.setTextFormat(Qt.TextFormat.PlainText)
+    identity_label.setWordWrap(True)
+    form.addRow("Film identity", identity_label)
     enabled = QCheckBox("Use non-linear footage and narration-matched images")
     enabled.setChecked(config.get("enabled", False))
     form.addRow(enabled)
@@ -43,19 +52,30 @@ def open_visual_editor(studio):
         rights[name] = field, note
     form.addRow(QLabel("Strict source and decoded-output cleaning is active."))
     listing = QListWidget()
+    listing.setIconSize(QSize(94, 54))
     layout.addWidget(listing, 1)
 
     def refresh():
         listing.clear()
         for asset in assets:
             item = f"{asset['description']} · {asset['status']} · {asset.get('license') or 'License not recorded'}"
-            listing.addItem(item)
-            listing.item(listing.count() - 1).setToolTip(asset.get("url", ""))
+            if not image_research.asset_eligible(asset, film):
+                item += " · Different film identity"
+            row = QListWidgetItem(item)
+            if asset.get("path"):
+                row.setIcon(QIcon(asset["path"]))
+            row.setToolTip(asset.get("url", ""))
+            listing.addItem(row)
 
     def edit(index, candidate):
         asset = QDialog(dialog)
         asset.setWindowTitle("Image details")
         fields = QFormLayout(asset)
+        if candidate.get("path"):
+            preview = QLabel()
+            preview.setPixmap(QPixmap(candidate["path"]).scaled(
+                240, 144, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            fields.addRow(preview)
         form_fields = {}
         for key, label in (("description", "What does the image show?"), ("url", "Source URL"),
                            ("license", "License"), ("attribution", "Attribution"), ("note", "Permission / exception documentation")):
@@ -129,34 +149,145 @@ def open_visual_editor(studio):
             copyfile(source, cached)
         edit(index, dict(path=str(cached), signature=signature, description=source.stem, status="unknown"))
 
-    def research(use_title=False):
-        title = studio.film_card.get("title") or studio.title.text()
-        query = title.strip()
-        if not use_title:
-            query, ok = QInputDialog.getText(dialog, "Online image research", "Film, person, place or narration topic", text=title)
-            if not ok:
+    def load_narration(import_text=False):
+        if not studio.voice_recording or not studio.voice_sync_valid():
+            raise ValueError("Merge & Synchronize the narration before adding image timing.")
+        recording = studio.voice_recording
+        captions = studio.voice_captions
+        if import_text:
+            path, _ = QFileDialog.getOpenFileName(dialog, "Import timed narration text", "",
+                                                  "Timed narration (*.srt *.vtt)")
+            if not path:
                 return
-        if not query.strip():
+            captions = Path(path)
+        parts = tuple(part for part in studio.voice_parts if part)
+
+        def ready(cues):
+            if not cues:
+                raise ValueError("Narration timing is unavailable. Import timed SRT or VTT narration text.")
+            image_narration.update(recording=str(recording.path), cues=cues)
+            narration_status.setText(f"{len(cues)} timed narration cues")
+
+        studio.background("Finding narration timing…",
+                          lambda progress: narration.transcript(recording, parts, captions, studio.cache, progress),
+                          ready)
+
+    cues = studio.image_cues()
+    narration_status = QLabel(f"{len(cues)} timed narration cues" if cues else "Add speech timing for researched images.")
+    form.addRow(narration_status)
+    narration_row = QHBoxLayout()
+    narration_row.addWidget(studio.button("Transcribe narration", load_narration))
+    narration_row.addWidget(studio.button("Import timed narration text…", lambda: load_narration(True)))
+    form.addRow(narration_row)
+
+    activity = QLabel()
+    activity.setWordWrap(True)
+    activity.setTextFormat(Qt.TextFormat.PlainText)
+    form.addRow(activity)
+    studio.statusBar().messageChanged.connect(activity.setText)
+
+    def download_result(row):
+        studio.background(f"Downloading image from {row['provider']}…",
+                          lambda progress: image_providers.download(studio.cache, row, progress),
+                          lambda data: edit(-1, data) if dialog.isVisible() else None)
+
+    def review(results):
+        rows, status = results
+        if not dialog.isVisible():
             return
+        chooser = QDialog(dialog)
+        chooser.setWindowTitle("Online image results")
+        chooser.resize(720, 520)
+        box = QVBoxLayout(chooser)
+        summary = QLabel("\n".join(f"{name} · {value}" for name, value in status.items()))
+        summary.setTextFormat(Qt.TextFormat.PlainText)
+        summary.setWordWrap(True)
+        box.addWidget(summary)
+        candidates = QListWidget()
+        candidates.setIconSize(QSize(94, 54))
+        box.addWidget(candidates, 1)
+        details = QLabel()
+        details.setTextFormat(Qt.TextFormat.PlainText)
+        details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        details.setWordWrap(True)
+        box.addWidget(details)
+        thumbnail = QLabel()
+        box.addWidget(thumbnail)
+        feedback = QLabel()
+        feedback.setTextFormat(Qt.TextFormat.PlainText)
+        box.addWidget(feedback)
+        studio.statusBar().messageChanged.connect(feedback.setText)
+        for row in rows:
+            candidates.addItem(f"{row['description']} · {row['provider']}")
 
-        def pick(results):
-            if not dialog.isVisible():
+        def selected():
+            index = candidates.currentRow()
+            if index < 0:
                 return
-            if not results:
-                raise ValueError("Wikimedia Commons returned no image results. Try a person, location or historical topic.")
-            labels = [f"{row['description']} · {row['license'] or 'Rights unknown'}" for row in results]
-            choice, accepted = QInputDialog.getItem(dialog, "Wikimedia Commons", "Choose an image to review", labels, editable=False)
-            if accepted:
-                row = results[labels.index(choice)]
-                studio.background("Downloading the selected Commons image…",
-                                  lambda _: editorial.download(studio.cache, row),
-                                  lambda data: edit(-1, data) if dialog.isVisible() else None)
+            row = rows[index]
+            details.setText(f"{row['url']}\n{row.get('license') or 'Rights unknown'} · Awaiting approval"
+                            + (f"\n{row['attribution']}" if row.get("attribution") else ""))
+            thumbnail.clear()
 
-        studio.background("Researching images on Wikimedia Commons…", lambda _: editorial.commons(studio.cache, query), pick,
-                          on_error=lambda message: studio.error(f"Online image research failed. You can import images locally. {message}"))
+        def load_thumbnail():
+            index = candidates.currentRow()
+            if index < 0:
+                return
+
+            def display(path):
+                if chooser.isVisible():
+                    candidates.item(index).setIcon(QIcon(str(path)))
+                    if candidates.currentRow() == index:
+                        thumbnail.setPixmap(QPixmap(str(path)))
+
+            studio.background("Loading image thumbnail…",
+                              lambda progress: image_providers.image_path(
+                                  studio.cache, rows[index], thumbnail=True, progress=progress), display)
+
+        candidates.currentRowChanged.connect(selected)
+        candidates.setCurrentRow(0)
+        controls = QHBoxLayout()
+        preview_button = studio.button("Load thumbnail", load_thumbnail)
+        approve_button = studio.button("Download and review rights", chooser.accept)
+        for control in (preview_button, approve_button):
+            control.setEnabled(bool(rows))
+            controls.addWidget(control)
+        controls.addWidget(studio.button("Close", chooser.reject))
+        box.addLayout(controls)
+        if chooser.exec() == QDialog.DialogCode.Accepted and candidates.currentRow() >= 0:
+            download_result(rows[candidates.currentRow()])
+
+    def research(missing_only=False):
+        spoken = image_narration.get("cues") or cues
+        image_research.queries(film, spoken)
+        key = ai_settings().value("production/tmdb_key", "", str).strip()
+        studio.background("Researching images online…", lambda progress: image_providers.discovery(
+            studio.cache, film, spoken, assets, key, progress, missing_only=missing_only), review)
+
+    def test_connections():
+        key = ai_settings().value("production/tmdb_key", "", str).strip()
+        studio.background("Testing live image providers…", lambda progress: image_providers.connections(key, progress),
+                          lambda status: review(([], status)))
+
+    def add_official():
+        page, accepted = QInputDialog.getText(dialog, "Official publicity", "Official press or rights-holder page URL")
+        if not accepted:
+            return
+        url, accepted = QInputDialog.getText(dialog, "Official publicity", "Direct image URL from that resource")
+        if not accepted:
+            return
+        description, accepted = QInputDialog.getText(dialog, "Official publicity", "What does this image show?")
+        if accepted and description.strip():
+            download_result(image_providers.official(film, page.strip(), url.strip(), description.strip()))
+
+    research_actions = QHBoxLayout()
+    for text, callback in (("Research online", research), ("Test provider connections", test_connections),
+                           ("Add official publicity URL…", add_official)):
+        research_actions.addWidget(studio.button(text, callback))
+    layout.addLayout(research_actions)
 
     actions = QHBoxLayout()
-    for text, callback in (("Research online", research), ("Import image", import_image),
+    for text, callback in (("Import image", import_image),
                            ("Edit image", lambda: edit(listing.currentRow(), assets[listing.currentRow()]) if listing.currentRow() >= 0 else None),
                            ("Replace", lambda: import_image(True)),
                            ("Remove", lambda: (assets.pop(listing.currentRow()), refresh()) if listing.currentRow() >= 0 else None)):
@@ -167,13 +298,13 @@ def open_visual_editor(studio):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
-    if automatic.isChecked():
+    if research_now or automatic.isChecked() and image_research.identity_key(film):
         from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, dialog, lambda: research(use_title=True))
+        QTimer.singleShot(0, dialog, lambda: studio.perform(lambda: research(missing_only=not research_now)))
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return
     result = dict(enabled=enabled.isChecked(), coverage=coverage.value(), assets=assets,
-                  automatic_research=automatic.isChecked())
+                  automatic_research=automatic.isChecked(), image_narration=image_narration)
     for name, (status, note) in rights.items():
         result[f"{name}_rights"] = status.currentText()
         result[f"{name}_note"] = note.text().strip()

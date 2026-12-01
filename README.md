@@ -63,6 +63,26 @@ native audio, then distributes distinct animated images over narrated picture. T
 reports coverage. For the default 20% target, export requires 19–21% of the complete runtime.
 Review the suggested images against the commentary before exporting.
 
+### Research from saved film metadata
+
+In **Edit metadata and graphic…**, confirm the official title and release year. An OMDb
+lookup can load the synopsis and IMDb ID. With a TMDB API key, **Load TMDB metadata by ID**
+can add the original title, TMDB ID, credits and character names. Enter filming locations
+from a reliable source when available. Choose **Find Images for This Movie** to save the
+metadata and open research with it.
+
+**Test provider connections** checks live Wikimedia Commons, Openverse, and TMDB access.
+Enter the optional TMDB API key in Film Information Manager. Official press images can be
+added by entering their source page and direct image URL. Review the source terms and
+record permission or a documented exception before using any image.
+
+Research prioritizes missing categories and compares online results with the selected
+film's title, release and external IDs. Review the source and document reuse permission
+before approving an image. Film-specific approvals are retained in the project and become
+ineligible when the film identity changes. To place researched images, **Merge & Synchronize**
+the narration, then choose **Transcribe narration** or **Import timed narration text…**
+for an SRT or VTT file on the merged recording clock, before branding and native-audio gaps.
+
 ## V3 AI Director
 
 **Fast Montage** remains available offline with the same FFmpeg editor and export workflow. **AI Director…** adds a script-driven workflow with Cultural Stories + Life Lessons as the default, separate Cultural Stories, Life Lessons and Psychological Analysis modes, and Custom Script for UTF-8 TXT or pasted text. Choose English, German or Spanish before generating a draft. Inspect the draft against its source evidence, apply edits, then approve the script. The script picker seeks the montage. When changing a linked clip, use **Link clip** and enter the evidence for the new association. Editing footage or script text invalidates a rendered narration bed; make or align the voice again after approving the edit.

@@ -2,13 +2,11 @@
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
-from io import BytesIO
 from json import loads
 from pathlib import Path
 from statistics import median
 import re
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 import cv2
 import numpy as np
@@ -123,7 +121,10 @@ def subject_anchor(path):
                  for axis, length in ((x, picture.width()), (y, picture.height())))
 
 
-def plan(clips, fps, branding, config, sections, gap, *, strict=False):
+def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None, timed=()):
+    from .image_research import asset_eligible, relevance
+
+    film = film or {}
     entries = timeline_entries(clips, fps)
     brand_at, brand_frames = branding_timing(clips, fps, branding)
     total = sum(c.frames for c in clips) + brand_frames
@@ -153,13 +154,17 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
             if size >= Fraction(9, 2) * fps:
                 if not (index and stop < len(entries) and adjacent_conflict(
                         entries[index - 1].segment, entries[stop].segment, fps, gap)):
-                    opportunities.append((index, stop, entry.position, size, section))
+                    center = entry.position + Fraction(size, 2)
+                    spoken = " ".join(text for first, last, text in timed
+                                      if first < center + fps and last > center - fps
+                                      and first < entry.position + size and last > entry.position)
+                    opportunities.append((index, stop, entry.position, size, section, spoken))
             if stop == len(entries):
                 break
             nxt = entries[stop]
             part = nxt.segment
             if (part.movie_audio or part.gap or part.locked or clips[nxt.edit_index].highlight
-                    or by_range.get((part.start, part.end)) != section
+                    or (not timed and by_range.get((part.start, part.end)) != section)
                     or entry.position < brand_at <= nxt.position):
                 break
             size += part.frames
@@ -167,7 +172,11 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
     matches = []
     seen = []
     for image in config.get("assets", []):
-        if image.get("status") not in APPROVED or not Path(image.get("path", "")).is_file():
+        if (image.get("status") not in APPROVED or not Path(image.get("path", "")).is_file()
+                or not asset_eligible(image, film)):
+            continue
+        researched = bool(image.get("category"))
+        if researched and not timed:
             continue
         signature = image.get("signature")
         if signature is not None and any((signature ^ prior).bit_count() <= 8 for prior in seen):
@@ -178,8 +187,8 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
         assigned = by_id.get(image.get("section"))
         tags = words(image.get("description", ""))
         options = []
-        for row, stop, start, length, section in opportunities:
-            if assigned and section != assigned:
+        for row, stop, start, length, section, spoken in opportunities:
+            if assigned and not timed and section != assigned:
                 continue
             score = len(tags & words(section.text)) if section else 0
             if image.get("section") == "Manual narration match":
@@ -189,7 +198,11 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
             first, last = image.get("start"), image.get("end")
             if first is not None and (start < first * fps or (start + length) > last * fps):
                 continue
-            if score or assigned:
+            if timed and image.get("section") != "Manual narration match":
+                score = relevance(image, spoken, film)
+                if assigned and not score:
+                    score = len(words(assigned.text) & words(spoken)) if not researched else 0
+            if score or assigned and not timed:
                 options.append((row, stop, start, length, section, score))
         if options:
             matches.append((image, options))
@@ -211,7 +224,9 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
         image, _ = matches.pop(n)
         position = start + (brand_frames if start >= brand_at else 0)
         chosen.append(Still(row, stop - row, position, length, image["path"], image.get("motion", MOTIONS[0]),
-                            section.id if section and image.get("section") != "Manual narration match" else image.get("section", ""), image.get("url", ""), image["status"],
+                            section.id if section and image.get("section") != "Manual narration match"
+                            else image.get("section") or image.get("subject") or "Timed narration",
+                            image.get("url", ""), image["status"],
                             image.get("license", ""), image.get("attribution", "")))
         covered += length
     coverage = 100 * covered / total
@@ -222,19 +237,19 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False):
     return tuple(sorted(chosen, key=lambda still: still.row)), stats
 
 
-def commons(cache, query):
+def commons(cache, query, *, scope=""):
     """Discover Commons originals with provenance. Approval remains an editorial decision."""
     if not query.strip():
         return []
-    key = sha256(query.strip().encode()).hexdigest()
+    key = sha256(f"v2:{scope}:{query.strip()}".encode()).hexdigest()
     saved = cache / f"commons-{key}.json"
     if saved.is_file():
         return loads(saved.read_text(encoding="utf-8"))
     parameters = dict(action="query", generator="search", gsrnamespace=6, gsrsearch=query + " filetype:bitmap",
-                      gsrlimit=18, prop="imageinfo", iiprop="url|extmetadata", iiurlwidth=1600, format="json")
+                      gsrlimit=18, prop="imageinfo", iiprop="url|extmetadata", iiurlwidth=1600, format="json", maxlag=5)
     url = "https://commons.wikimedia.org/w/api.php?" + urlencode(parameters)
-    with urlopen(Request(url, headers={"User-Agent": "MovieReviewStudio/3.8 (desktop image research)"}), timeout=12) as reply:
-        payload = loads(reply.read(3_000_000))
+    from .image_providers import request_json
+    payload = request_json(url)
     rows = []
     for page in payload.get("query", {}).get("pages", {}).values():
         if not page.get("imageinfo"):
@@ -244,26 +259,8 @@ def commons(cache, query):
         def field(key):
             from html import unescape
             return unescape(re.sub(r"<[^>]+>", "", metadata.get(key, {}).get("value", ""))).strip()
-        rows.append(dict(description=field("ImageDescription")[:450] or page.get("title", "").removeprefix("File:"), url=info.get("descriptionurl", ""),
-                         download=info.get("thumburl", info.get("url", "")), license=field("LicenseShortName"),
+        rows.append(dict(title=page.get("title", ""), categories=field("Categories"), description=field("ImageDescription")[:450] or page.get("title", "").removeprefix("File:"), url=info.get("descriptionurl", ""),
+                         download=info.get("url", ""), thumbnail=info.get("thumburl", ""), license=field("LicenseShortName"),
                          license_url=field("LicenseUrl"), attribution=field("Artist"), status="unknown"))
     atomic_json(saved, rows)
     return rows
-
-
-def download(cache, row):
-    url = row["download"]
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname != "upload.wikimedia.org":
-        raise ValueError("The selected image has no supported Wikimedia download.")
-    path = cache / f"press-{sha256(url.encode()).hexdigest()}.png"
-    if not path.is_file():
-        from PySide6.QtGui import QImage
-        with urlopen(Request(url, headers={"User-Agent": "MovieReviewStudio/3.8 (desktop image research)"}), timeout=12) as reply:
-            data = BytesIO(reply.read(18_000_001))
-        if data.getbuffer().nbytes > 18_000_000:
-            raise ValueError("The image exceeds the 18 MB cache limit.")
-        image = QImage.fromData(data.getvalue())
-        if image.isNull() or not image.save(str(path)):
-            raise ValueError("The provider did not return a usable photograph.")
-    return dict(row, path=str(path), signature=image_signature(path))

@@ -323,7 +323,7 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output, 
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
-           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False, visual=None, sections=()) -> Path:
+           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False, visual=None, sections=(), timed_images=()) -> Path:
     preview = destination is None
     preview_quality = preview or overlay_test
     if has_picture_gap(clips):
@@ -348,7 +348,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         if any(clip.highlight for clip in clips):
             raise ValueError("Replace legacy audio passages with native original audio on the matching movie clips.")
     stills, stats = plan(clips, movie.fps, branding, visual or {}, sections, min_gap,
-                         strict=not preview and not overlay_test)
+                         strict=not preview and not overlay_test, film=card, timed=timed_images)
     if visual and visual.get("enabled"):
         diagnostics["image_coverage"] = stats
         diagnostics["image_segments"] = [vars(still) for still in stills]

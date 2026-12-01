@@ -440,18 +440,33 @@ class Studio(QMainWindow):
         from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QInputDialog
         dialog = QDialog(self)
         dialog.setWindowTitle("Film Information Manager")
-        form = QFormLayout(dialog)
-        fields = {key: QLineEdit(str(self.film_card.get(key, ""))) for key in production.FIELDS}
-        if not fields["title"].text():
-            fields["title"].setText(self.title.text())
-        if not fields["year"].text() and self.year.value():
-            fields["year"].setText(str(self.year.value()))
+        dialog.resize(660, 680)
+        outer = QVBoxLayout(dialog)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = QFormLayout(content)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        metadata_fields = {**production.FIELDS, **production.RESEARCH_FIELDS}
+        fields = {key: QLineEdit(str(self.film_card.get(key, ""))) for key in metadata_fields}
         for key, field in fields.items():
-            form.addRow(production.FIELDS[key], field)
+            form.addRow(metadata_fields[key], field)
         poster = QLineEdit(self.film_card.get("poster", ""))
         key = QLineEdit(ai_settings().value("production/omdb_key", "", str))
         key.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("OMDb API key (optional)", key)
+        tmdb_key = QLineEdit(ai_settings().value("production/tmdb_key", "", str))
+        tmdb_key.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("TMDB API key (optional)", tmdb_key)
+        looked_up = False
+
+        def lookup_tmdb():
+            imdb = fields["imdb_id"].text().strip()
+            tmdb = fields["tmdb_id"].text().strip()
+            api_key = tmdb_key.text()
+            self.background("Loading film information by external ID…",
+                            lambda _: production.tmdb_details(self.cache, api_key, imdb=imdb, tmdb=tmdb), populate)
         form.addRow("Poster", poster)
 
         def pick_poster():
@@ -459,8 +474,28 @@ class Studio(QMainWindow):
             if name and not QPixmap(name).isNull():
                 poster.setText(name)
 
+        def populate(data):
+            nonlocal looked_up
+            if dialog.isVisible():
+                looked_up = True
+                previous_imdb = fields["imdb_id"].text().strip()
+                if previous_imdb and data.get("imdb_id") and previous_imdb != data["imdb_id"]:
+                    for field in ("tmdb_id", "locations", "characters", "original_title", "original_language"):
+                        fields[field].clear()
+                for name, value in data.items():
+                    if name in fields:
+                        fields[name].setText(value)
+                if data.get("poster"):
+                    poster.setText(data["poster"])
+
         def lookup():
             query = fields["title"].text().strip()
+            imdb = fields["imdb_id"].text().strip()
+            if imdb:
+                api_key = key.text()
+                self.background("Loading film information by IMDb ID…",
+                                lambda _: production.movie_details(self.cache, api_key, imdb), populate)
+                return
             if not query:
                 raise ValueError("Enter a film title to search.")
             api_key = key.text()
@@ -478,12 +513,6 @@ class Studio(QMainWindow):
                 if ok:
                     code = choices[labels.index(chosen)]["imdbID"]
                     self.background("Loading film information…", lambda _: production.movie_details(self.cache, api_key, code), populate)
-
-            def populate(data):
-                if dialog.isVisible():
-                    for name, field in fields.items():
-                        field.setText(data.get(name, ""))
-                    poster.setText(data.get("poster", ""))
 
             self.background("Searching OMDb…", lambda _: production.lookup(
                 self.cache, api_key, s=query, type="movie", **({"y": year} if year else {})), results)
@@ -537,15 +566,32 @@ class Studio(QMainWindow):
         for text, action in (("Search by title and year", lookup), ("Import poster…", pick_poster), ("Preview graphic", preview)):
             row.addWidget(self.button(text, action))
         form.addRow(row)
+        form.addRow(self.button("Load TMDB metadata by ID", lookup_tmdb))
+
+        def find_for_film():
+            from .image_research import queries
+            queries(values())
+            find_images.setProperty("openResearch", True)
+            dialog.accept()
+
+        find_images = self.button("Find Images for This Movie", find_for_film)
+        outer.addWidget(find_images)
         form.addRow(self.button("Test Overlay — 15 Seconds", lambda: self.test_film_overlay(values())))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
+        outer.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.record_edit()
-            self.film_card = values()
+            updated = values()
+            if not looked_up and any(updated.get(field, "") != self.film_card.get(field, "")
+                                     for field in ("title", "year")):
+                for field in ("imdb_id", "tmdb_id"):
+                    if updated.get(field) == self.film_card.get(field):
+                        updated[field] = ""
+            self.film_card = updated
             ai_settings().setValue("production/omdb_key", key.text().strip())
+            ai_settings().setValue("production/tmdb_key", tmdb_key.text().strip())
             self.invalidate_preview()
             self.refresh()
             if self.project_path is not None:
@@ -555,6 +601,9 @@ class Studio(QMainWindow):
                 self.statusBar().showMessage("Film information overlay settings saved.")
             else:
                 self.statusBar().showMessage("Film information overlay settings applied.")
+            if find_images.property("openResearch"):
+                from .visual_editor import open_visual_editor
+                open_visual_editor(self, research_now=True)
 
     def test_film_overlay(self, card):
         from time import time_ns
@@ -768,6 +817,21 @@ class Studio(QMainWindow):
     def open_visual_editor(self):
         from .visual_editor import open_visual_editor
         open_visual_editor(self)
+
+    def image_cues(self):
+        if not self.voice_sync_valid():
+            return ()
+        data = self.visual.get("image_narration", {})
+        if data.get("recording") == str(getattr(self.voice_recording, "path", "")):
+            return data.get("cues", ())
+        return self.voice_sync.get("cues", ())
+
+    def image_timing(self):
+        from .image_research import project_cues
+
+        if not self.movie or not self.voice_sync_valid():
+            return ()
+        return project_cues(self.image_cues(), self.voice_sync["schedule"], self.movie.fps)
 
     def editorial_order(self, clips, movie, analysis, gap, script=()):
         if not self.visual.get("enabled") or self.visual.get("movie_rights") not in editorial.APPROVED:
@@ -1631,6 +1695,8 @@ class Studio(QMainWindow):
         self.background("Preparing movie source…", load, self.apply_movie)
 
     def apply_movie(self, result):
+        if self.movie is not None and result[1] != self.source_key:
+            self.film_card = production.CARD_DEFAULTS.copy()
         self.movie, self.source_key = result
         self.visual = {}
         self.movie_range = None
@@ -1852,6 +1918,7 @@ class Studio(QMainWindow):
             return recording, (picture, sections, bed, evidence, {
                 "stamp": self.voice_edit_stamp(picture, sections), "schedule": schedule,
                 "length": length, "aligned": aligned, "fit": fit or adapt, "adaptive": adapt, "notices": notices,
+                "cues": cues,
                 "picture_samples": int(sum(c.frames for c in picture if not c.movie_audio)
                                        * narration.RATE / movie.fps),
                 "identities": [part.stamp for part in parts],
@@ -2654,7 +2721,7 @@ class Studio(QMainWindow):
                         fade_ending=assembly and self.cinema_settings.get("fade", False),
                         branding=self.branding if assembly else None, card=self.film_card if assembly else None,
                         narration_offset=narration_offset, visual=self.visual if assembly else None,
-                        sections=self.script if assembly else (),
+                        sections=self.script if assembly else (), timed_images=self.image_timing() if assembly else (),
                         isolated_native=self.cinema_settings.get("extended", False)), lambda path: self.load_player(
                         path, label, montage=assembly, position=position, autoplay=autoplay))
 
@@ -2911,7 +2978,8 @@ class Studio(QMainWindow):
         if self.highlights:
             self.highlight_list.setCurrentIndex(max(0, min(index, len(self.highlights) - 1)))
         self.image_slots, visual_stats = editorial.plan(
-            self.clips, movie.fps, self.branding, self.visual, self.script, self.source_gap.value()
+            self.clips, movie.fps, self.branding, self.visual, self.script, self.source_gap.value(),
+            film=self.film_card, timed=self.image_timing()
         ) if movie else ((), {})
         entries = timeline_entries(self.clips, movie.fps) if movie else []
         if brand_frames:
@@ -3176,7 +3244,7 @@ class Studio(QMainWindow):
             report["film_information"] = {"start_frame": start, "frames": length}
         if self.visual.get("enabled"):
             images, stats = editorial.plan(self.clips, fps, self.branding, self.visual, self.script,
-                                          self.source_gap.value())
+                                          self.source_gap.value(), film=self.film_card, timed=self.image_timing())
             report["image_coverage"] = stats
             report["image_segments"] = [vars(image) for image in images]
         if getattr(self.analysis, "rejected", ()):
@@ -3242,7 +3310,7 @@ class Studio(QMainWindow):
                             fade_ending=self.cinema_settings.get("fade", False), narration_samples=self.adaptive_samples(),
                             branding=self.branding, card=self.film_card, narration_offset=self.film_narration_offset(),
                             isolated_native=self.cinema_settings.get("extended", False), diagnostics=details,
-                            visual=self.visual, sections=self.script)
+                            visual=self.visual, sections=self.script, timed_images=self.image_timing())
             except (OSError, RuntimeError, ValueError) as error:
                 details.update(passed=False, error=str(error), ffmpeg_details=getattr(error, "media_details", ""))
                 atomic_json(self.export_diagnostics, details)

@@ -17,6 +17,8 @@ FIELDS = {
     "original_language": "Original language", "language": "Languages reported by OMDb",
     "runtime": "Runtime", "cast": "Main cast",
 }
+RESEARCH_FIELDS = {"synopsis": "Synopsis", "imdb_id": "IMDb ID", "tmdb_id": "TMDB ID",
+                   "locations": "Filming locations", "characters": "Character names"}
 CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 10, "entrance": 1.0, "exit": 0.9,
                  "position": "Lower left", "scale": 100, "opacity": 82, "animated": True}
 
@@ -101,17 +103,59 @@ def lookup_poster(cache, raw):
 
 
 def movie_details(cache, key, imdb_id):
-    found = lookup(cache, key, i=imdb_id)
+    found = lookup(cache, key, i=imdb_id, plot="full")
     if found.get("Response") != "True":
         raise ValueError(found.get("Error", "The selected film could not be loaded."))
     names = {"title": "Title", "year": "Year", "genre": "Genre", "director": "Director",
-             "country": "Country", "rating": "imdbRating", "language": "Language", "runtime": "Runtime", "cast": "Actors"}
+             "country": "Country", "rating": "imdbRating", "language": "Language", "runtime": "Runtime", "cast": "Actors",
+             "synopsis": "Plot", "imdb_id": "imdbID"}
     fields = {name: found[field] for name, field in names.items()
               if found.get(field) and found[field] != "N/A"}
     poster = lookup_poster(cache, found.get("Poster"))
     if poster:
         fields["poster"] = poster
     return fields
+
+
+def tmdb_details(cache, key, *, imdb="", tmdb=""):
+    """Enrich the selected film through an explicit external ID."""
+    import re
+
+    if not key.strip():
+        raise ValueError("Set a TMDB API key to retrieve TMDB metadata.")
+    if ((not imdb and not tmdb) or (imdb and not re.fullmatch(r"tt\d{5,}", imdb))
+            or (tmdb and not re.fullmatch(r"[0-9]+", tmdb))):
+        raise ValueError("Enter a valid IMDb or TMDB ID first.")
+    cache_path = cache / f"tmdb-movie-{imdb or 'none'}-{tmdb or 'none'}.json"
+    if cache_path.is_file():
+        return loads(cache_path.read_text(encoding="utf-8"))
+
+    def request(path, **params):
+        return json_request("https://api.themoviedb.org/3/" + path + "?" + urlencode({"api_key": key.strip(), **params}))
+
+    if not tmdb:
+        found = request(f"find/{imdb}", external_source="imdb_id").get("movie_results", ())
+        if len(found) != 1:
+            raise ValueError("TMDB did not return a unique film for that IMDb ID.")
+        tmdb = str(found[0]["id"])
+    movie = request(f"movie/{tmdb}", append_to_response="credits,external_ids")
+    if str(movie.get("id")) != tmdb or imdb and movie.get("imdb_id") != imdb:
+        raise ValueError("The TMDB film does not match the selected external IDs.")
+    credits = movie.get("credits", {})
+    actors = credits.get("cast", ())[:8]
+    values = {
+        "title": movie.get("title", ""), "original_title": movie.get("original_title", ""),
+        "year": movie.get("release_date", "")[:4], "original_language": movie.get("original_language", ""),
+        "synopsis": movie.get("overview", ""), "imdb_id": movie.get("imdb_id") or "", "tmdb_id": tmdb,
+        "director": ", ".join(person["name"] for person in credits.get("crew", ()) if person.get("job") == "Director"),
+        "cast": ", ".join(person["name"] for person in actors),
+        "characters": ", ".join(person["character"] for person in actors if person.get("character")),
+        "genre": ", ".join(item["name"] for item in movie.get("genres", ())),
+        "country": ", ".join(item["name"] for item in movie.get("production_countries", ())),
+    }
+    enriched = {name: value for name, value in values.items() if value}
+    atomic_json(cache_path, enriched)
+    return enriched
 
 
 def require_card_timing(clips, fps, branding, card, has_voice, offset_frames=0):

@@ -92,16 +92,27 @@ class EditorialExportTests(TestCase):
             ffmpeg("-f", "lavfi", "-i", "sine=frequency=997:duration=45", str(narration))
             ffmpeg("-f", "lavfi", "-i", "color=c=0x567789:size=224x126:rate=5:duration=15",
                    "-c:v", "libx264", str(branding))
-            assets = []
+            from movie_review_studio import image_research
+
+            provider_rows = []
+            paths = {}
+            card = dict(production.CARD_DEFAULTS, title="Perfect Days", year="2023", imdb_id="tt27503384", tmdb_id="976893", enabled=True,
+                        delay=17, duration=10)
             for i, color in enumerate(((30, 188, 202), (184, 56, 110), (28, 87, 244))):
                 path = root / f"desert-{i}.png"
                 photo = np.full((480, 960, 3), color, np.uint8)
                 cv2.circle(photo, (330 + i * 130, 180 + i * 20), 135, (210, 215, 245), -1)
                 cv2.rectangle(photo, (470, 285), (880, 440), (75, 49, 129), -1)
                 self.assertTrue(cv2.imwrite(str(path), photo))
-                assets.append(dict(path=str(path), description="Colored desert rock formations",
-                                   signature=editorial.image_signature(path), status="authorized",
-                                   section="Manual narration match", start=5, end=55))
+                url = f"https://example.org/asset/{i}"
+                paths[url] = path
+                provider_rows.append(dict(title="Perfect Days (2023 film)", description="Colored desert rock formations",
+                                          url=url, download=url, license="CC BY 4.0"))
+            discovered = image_research.research(root, card, (), (),
+                                                lambda *_args, **_kwargs: provider_rows, lambda _: None)
+            self.assertEqual(len(discovered), 3)
+            assets = [dict(row, path=str(paths[row["url"]]), signature=editorial.image_signature(paths[row["url"]]),
+                           status="authorized", note="Fixture author granted reuse.") for row in discovered]
             clips = [cut(i) for i in range(0, 111, 10)]
             clips[0] = replace(clips[0], role="Opening", original=True)
             clips[6] = replace(clips[6], role="Highlight 1", original=True)
@@ -111,13 +122,13 @@ class EditorialExportTests(TestCase):
             scan = Analysis(580, 0, clips)
             args = (movie, scan, clips, narration, None, root, lambda _: None)
             brand = dict(enabled=True, path=str(branding), duration=15, audio=False)
-            card = dict(production.CARD_DEFAULTS, title="Desert essay", enabled=True, delay=17, duration=10)
             visual = dict(enabled=True, movie_rights="authorized", coverage=20, assets=assets)
             output, baseline = root / "editorial.mp4", root / "baseline.mp4"
             report = {}
             with patch.object(render, "dimensions", return_value=(224, 126)):
                 render.render(*args, destination=output, fitted_duration=True, branding=brand, card=card,
-                              visual=visual, diagnostics=report)
+                              visual=visual, diagnostics=report,
+                              timed_images=((25, 275, "Perfect Days is the title used in this generated-media fixture."),))
                 render.render(*args, destination=baseline, fitted_duration=True, branding=brand, card=card)
             self.assertEqual(report["image_coverage"]["image_coverage"], 20)
             self.assertEqual(report["actual_video_frames"], 375)
@@ -135,6 +146,8 @@ class EditorialExportTests(TestCase):
                 return np.frombuffer(pixels, np.uint8).reshape(-1, 32, 56, 3).astype(np.int16)
             picture, control = (decoded_picture(path) for path in (output, baseline))
             for row in report["image_segments"]:
+                self.assertIn(row["url"], paths)
+                self.assertEqual(row["status"], "authorized")
                 first, count = row["position"], row["frames"]
                 self.assertGreater(np.mean(np.abs(picture[first] - control[first])), 25)
                 self.assertGreater(np.mean(np.abs(picture[first] - picture[first + count - 1])), 1)
