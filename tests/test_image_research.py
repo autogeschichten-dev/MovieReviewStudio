@@ -51,7 +51,7 @@ class ImageResearchTests(TestCase):
             image.touch()
             asset = research.vetted(dict(title="Perfect Days 2023 film still", description="Hirayama sweeps."),
                                     research.Query("stills", ""), FILM)
-            asset.update(path=str(image), status="authorized")
+            asset.update(path=str(image), status="authorized", note="Fixture license.")
             config = dict(enabled=True, movie_rights="authorized", assets=[asset])
             timed = [(50, 75, "Hirayama sweeps."), (75, 100, "Wim Wenders frames the scene.")]
             stills, stats = editorial.plan(clips, Fraction(5), {}, config, (), 5, film=FILM, timed=timed, strict=True)
@@ -87,6 +87,24 @@ class ImageResearchTests(TestCase):
                 self.assertEqual(studio.film_card["title"], FILM["title"])
             finally:
                 studio.close()
+
+    def test_straight_story_rejects_incidental_production_mentions(self):
+        film = dict(title="The Straight Story", year="1999", imdb_id="tt0166896", tmdb_id="404",
+                    director="David Lynch")
+        query = research.Query("publicity", "")
+        for title in ("Mulholland Drive publicity photograph", "Ronnie Rocket screenplay"):
+            self.assertIsNone(research.vetted({"title": title, "description": "Lynch also directed The Straight Story (1999)."},
+                                              query, film))
+        self.assertIsNotNone(research.vetted({"title": "The Straight Story (1999) poster"}, query, film))
+
+    def test_tmdb_resolves_an_exact_title_and_year(self):
+        with TemporaryDirectory() as folder, patch.object(production, "json_request", side_effect=[
+            {"results": [{"id": 404, "title": "The Straight Story", "release_date": "1999-05-21"},
+                         {"id": 70, "title": "The Straight Story", "release_date": "2012-01-01"}]},
+            {"id": 404, "title": "The Straight Story", "release_date": "1999-05-21"},
+        ]):
+            result = production.tmdb_details(Path(folder), "fixture", title="The Straight Story", year="1999")
+        self.assertEqual(result["tmdb_id"], "404")
 
     def test_tmdb_enrichment_is_keyed_to_existing_imdb_id(self):
         result = dict(id=976893, title="Perfect Days", imdb_id=FILM["imdb_id"], release_date="2023-05-25",

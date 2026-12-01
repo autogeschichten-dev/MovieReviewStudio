@@ -103,7 +103,10 @@ class ProductionExportTests(TestCase):
     def test_ai_director(self):
         self.check_workflow(directed=True)
 
-    def check_workflow(self, directed):
+    def test_fast_montage_auto_places_approved_images(self):
+        self.check_workflow(directed=False, auto_images=True)
+
+    def check_workflow(self, directed, auto_images=False):
         from PySide6.QtGui import QColor, QImage
         from PySide6.QtWidgets import QApplication, QDialog
         from movie_review_studio.app import Studio
@@ -155,6 +158,22 @@ class ProductionExportTests(TestCase):
             ):
                 with patch("movie_review_studio.app.QFileDialog.getOpenFileName", return_value=(str(source), "")):
                     studio.import_movie()
+                if auto_images:
+                    from movie_review_studio import editorial
+                    import cv2
+                    rng = np.random.default_rng(625)
+                    images = []
+                    for index in range(14):
+                        path = root / f"approved-{index}.png"
+                        pixels = np.repeat(np.repeat(rng.integers(60, 225, (12, 18, 3), dtype=np.uint8), 48, axis=0), 48, axis=1)
+                        self.assertTrue(cv2.imwrite(str(path), pixels))
+                        images.append(dict(path=str(path), status="authorized", note="Generated for test.",
+                                           category="actor", subject="Richard Farnsworth", description="Actor portrait fixture",
+                                           signature=editorial.image_signature(path)))
+                    studio.visual = dict(movie_rights="authorized", assets=images)
+                    captions = root / "narration.srt"
+                    captions.write_text("1\n00:00:00,000 --> 00:01:15,000\nRichard Farnsworth performance.\n", encoding="utf-8")
+                    studio.voice_captions = captions
                 studio.load_voice_parts(0, parts)
                 with patch("movie_review_studio.app.QFileDialog.getOpenFileName", return_value=(str(music), "")):
                     studio.import_audio("music")
@@ -167,6 +186,10 @@ class ProductionExportTests(TestCase):
                 self.assertEqual(studio.voice_recording.duration, 75)
                 report = studio.validation_report()
                 self.assertTrue(report["passed"])
+                if auto_images:
+                    self.assertTrue(studio.visual["enabled"])
+                    self.assertAlmostEqual(report["image_coverage"]["image_coverage"], 20, delta=1)
+                    self.assertTrue(all("Richard Farnsworth" in image.narration for image in studio.image_slots))
                 audio = [clip for clip in studio.clips if clip.movie_audio]
                 self.assertEqual({clip.role for clip in audio},
                                  {"Opening", "Highlight 1", "Highlight 2", "Highlight 3", "Ending"})
@@ -181,6 +204,10 @@ class ProductionExportTests(TestCase):
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     studio.export()
+                if auto_images:
+                    import json
+                    diagnostics = json.loads(out.with_suffix(".export-diagnostics.json").read_text())
+                    self.assertEqual(len(diagnostics["decoded_image_checks"]), len(studio.image_slots))
             movie = inspect(out)
             self.assertEqual(frame_clock(movie)[0], 75 + sum(clip.frames for clip in audio) + brand_frames)
             samples = np.frombuffer(ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000",

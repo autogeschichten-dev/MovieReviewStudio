@@ -71,6 +71,9 @@ def queries(card, cues=()):
     film = f'"{title}" {year}'
     result = [
         Query("stills", f"{film} film stills"),
+        Query("stills", f"{film} movie photographs"),
+        Query("publicity", f"{film} poster"),
+        Query("publicity", f"{film} press photos"),
         Query("behind the scenes", f'{film} {" ".join(directors[:1])} behind the scenes'),
         Query("publicity", f"{film} official publicity"),
     ]
@@ -113,31 +116,37 @@ def vetted(row, query, card):
         if ((stated_imdb and card.get("imdb_id") and card["imdb_id"].lower() not in stated_imdb)
                 or (stated_tmdb and card.get("tmdb_id") and str(card["tmdb_id"]) not in stated_tmdb)):
             return None
-        if not any(contains(text, title) for title in titles):
+        attributed = " ".join(str(row.get(field, "")) for field in ("title", "description"))
+        anchored = any(contains(row.get("title", ""), title) or
+                       bool(re.search(rf"(?:from|for|of|on set of) (?:the film )?{re.escape(normalize(title))}\b",
+                                      normalize(row.get("description", "")))) for title in titles if title)
+        if not anchored and not any(contains(attributed, item) for item in ids if item):
             return None
         years = set()
         for title in filter(None, titles):
             years.update(re.findall(rf"{re.escape(normalize(title))} (?:film )?((?:18|19|20)\d{{2}})\b", normalize(text)))
         if years - {year} or not (year in years or any(contains(text, item) for item in ids if item)):
             return None
-        return dict(base, movie_identity=identity_key(card), movie_year=year)
+        return dict(base, movie_identity=identity_key(card), movie_year=year, relevance="Film title and identity evidence")
     if not contains(text, query.subject):
         return None
     if query.category in {"actor", "director"}:
         occupation = {"actor", "actress", "film", "cinema"} if query.category == "actor" else {"director", "filmmaker", "film"}
         if not occupation.intersection(normalize(text).split()):
             return None
-    return base
+    return dict(base, relevance="Named narration subject")
 
 
-def research(cache, card, cues, assets, search, progress, *, missing_only=False):
+def research(cache, card, cues, assets, search, progress, *, missing_only=False, rejected=None):
     active = [asset for asset in assets if asset_eligible(asset, card)
               and asset.get("status") in {"authorized", "documented exception"}]
     completed = {(row.get("category"), row.get("subject", "")) for row in active}
     candidates = {}
     seen = {row.get("url") for row in active}
+    counted = set()
     pending = list(queries(card, cues))
-    pending.sort(key=lambda query: (query.category, query.subject) in completed)
+    rank = {"stills": 0, "publicity": 0, "behind the scenes": 1, "director": 2, "actor": 2}
+    pending.sort(key=lambda query: ((query.category, query.subject) in completed, rank.get(query.category, 3)))
     if missing_only:
         pending = [query for query in pending if (query.category, query.subject) not in completed]
     scope = sha256(json.dumps([identity_key(card), sorted((k, str(v)) for k, v in card.items()
@@ -148,6 +157,12 @@ def research(cache, card, cues, assets, search, progress, *, missing_only=False)
             found = vetted(row, query, card)
             if found and row.get("url") and row.get("download") and row["url"] not in seen:
                 candidates.setdefault(row["url"], found)
+            elif not found and rejected is not None and row.get("url") not in counted:
+                reason = "unverified film identity" if query.category in FILM_CATEGORIES else "unmatched subject"
+                rejected[reason] = rejected.get(reason, 0) + 1
+                counted.add(row.get("url"))
+        if len(candidates) >= 80:
+            break
     return list(candidates.values())
 
 

@@ -464,9 +464,12 @@ class Studio(QMainWindow):
         def lookup_tmdb():
             imdb = fields["imdb_id"].text().strip()
             tmdb = fields["tmdb_id"].text().strip()
+            from .image_providers import request_json
             api_key = tmdb_key.text()
+            title, year = fields["title"].text().strip(), fields["year"].text().strip()
             self.background("Loading film information by external ID…",
-                            lambda _: production.tmdb_details(self.cache, api_key, imdb=imdb, tmdb=tmdb), populate)
+                            lambda _: production.tmdb_details(self.cache, api_key, imdb=imdb, tmdb=tmdb,
+                                                              title=title, year=year, requester=request_json), populate)
         form.addRow("Poster", poster)
 
         def pick_poster():
@@ -566,7 +569,7 @@ class Studio(QMainWindow):
         for text, action in (("Search by title and year", lookup), ("Import poster…", pick_poster), ("Preview graphic", preview)):
             row.addWidget(self.button(text, action))
         form.addRow(row)
-        form.addRow(self.button("Load TMDB metadata by ID", lookup_tmdb))
+        form.addRow(self.button("Look up TMDB metadata", lookup_tmdb))
 
         def find_for_film():
             from .image_research import queries
@@ -784,6 +787,7 @@ class Studio(QMainWindow):
         options.addWidget(self.button("Original audio…", self.configure_cinema))
         options.addWidget(self.button("Visual Editor…", self.open_visual_editor))
         options.addWidget(self.button("Regenerate visuals", self.regenerate_visual))
+        options.addWidget(self.button("Auto Place Approved Images", self.auto_place_images))
         self.duration_details = QLabel()
         self.duration_details.setWordWrap(True)
         options.addWidget(self.duration_details, 1)
@@ -832,6 +836,71 @@ class Studio(QMainWindow):
         if not self.movie or not self.voice_sync_valid():
             return ()
         return project_cues(self.image_cues(), self.voice_sync["schedule"], self.movie.fps)
+
+    def image_coverage_message(self):
+        frames = self.timeline.total
+        coverage = sum(image.frames for image in self.image_slots) * 100 / frames if frames else 0
+        message = f"{len(self.image_slots)} images scheduled · {coverage:.1f}% screen coverage."
+        if coverage < 19:
+            message += " Add approved images or timed narration in Visual Editor to reach 19–21%."
+        return message
+
+    def auto_place_images(self):
+        if self.visual.get("movie_rights") not in editorial.APPROVED:
+            raise ValueError("Document movie reuse rights in Visual Editor before placing images.")
+        if not self.clips:
+            raise ValueError("Generate a Fast Montage before placing images.")
+        if not self.visual.get("enabled"):
+            self.record_edit()
+            self.visual = dict(self.visual, enabled=True)
+        if not self.image_timing() and self.voice_sync_valid() and self.voice_recording:
+            parts = tuple(part for part in self.voice_parts if part)
+            recording = self.voice_recording
+
+            def ready(cues):
+                if cues:
+                    self.record_edit()
+                    self.visual = dict(self.visual, image_narration={"recording": str(recording.path), "cues": cues})
+                self.invalidate_preview()
+                self.refresh()
+                self.statusBar().showMessage(self.image_coverage_message())
+
+            self.background("Finding narration timestamps for approved images…",
+                            lambda progress: narration.transcript(recording, parts, self.voice_captions,
+                                                                  self.cache, progress), ready,
+                            on_error=lambda _: self.statusBar().showMessage(
+                                "Narration timing unavailable. Import timed SRT or VTT in Visual Editor."))
+            return
+        self.invalidate_preview()
+        self.refresh()
+        self.statusBar().showMessage(self.image_coverage_message())
+
+    def image_at_row(self, row):
+        return next((image for image in self.image_slots if image.row <= row < image.row + image.count), None)
+
+    def edit_image_placement(self, image, path=None, position=None):
+        pins = dict(self.visual.get("image_positions", {}))
+        removed = set(self.visual.get("excluded_images", ()))
+        pins.pop(image.path, None)
+        if path != image.path:
+            removed.add(image.path)
+        if path is not None:
+            removed.discard(path)
+            pins[path] = position
+        excluded_ranges = list(self.visual.get("excluded_image_ranges", ()))
+        if path is None:
+            excluded_ranges.append([image.position, image.position + image.frames])
+        updated = dict(self.visual, image_positions=pins, excluded_images=sorted(removed),
+                       excluded_image_ranges=excluded_ranges)
+        stills, _ = editorial.plan(self.clips, self.movie.fps, self.branding, updated, self.script,
+                                   self.source_gap.value(), film=self.film_card, timed=self.image_timing())
+        if path is not None and not any(still.path == path and still.position == position for still in stills):
+            raise ValueError("Choose a narration interval where this image matches and the surrounding cuts are valid.")
+        self.record_edit()
+        self.visual = updated
+        self.invalidate_preview()
+        self.refresh()
+        self.statusBar().showMessage(self.image_coverage_message())
 
     def editorial_order(self, clips, movie, analysis, gap, script=()):
         if not self.visual.get("enabled") or self.visual.get("movie_rights") not in editorial.APPROVED:
@@ -1573,7 +1642,7 @@ class Studio(QMainWindow):
         logging.error("%s", message)
         QMessageBox.warning(self, "Movie Review Studio", message)
 
-    def background(self, message, operation, on_result, *, on_error=None):
+    def background(self, message, operation, on_result, *, on_error=None, on_observation=None):
         self.tabs.setEnabled(False)
         if self.voice_manager:
             self.voice_manager.setEnabled(False)
@@ -1634,7 +1703,7 @@ class Studio(QMainWindow):
                 stage, estimate = "", None
             show_time()
         self.job.signals.progress.connect(update_progress)
-        self.job.signals.observation.connect(self.show_observation)
+        self.job.signals.observation.connect(on_observation or self.show_observation)
         timer.timeout.connect(show_time)
         timer.start(1000)
 
@@ -1750,13 +1819,15 @@ class Studio(QMainWindow):
         if populated != previous and populated and self.adaptive_duration():
             self.measure_voice()
 
-    def measure_voice(self):
+    def measure_voice(self, done=None):
         parts = tuple(part for part in self.voice_parts if part)
         if parts:
             pause, trim = self.voice_pause, self.voice_trim
             def apply(recording):
                 self.voice_recording = recording
                 self.refresh()
+                if done:
+                    done()
             self.background("Measuring combined narration…",
                             lambda progress: narration.merge(parts, pause, trim, self.cache, progress), apply)
 
@@ -1881,8 +1952,9 @@ class Studio(QMainWindow):
                 if (native and not self.cinema_settings.get("native_audio") and not has_picture_gap(clips)
                         and not any(clip.movie_audio for clip in clips)):
                     source_clips = adaptive.native_audio(clips, self.cinema_settings, movie.has_audio, movie.fps, gap)
-                cues = []
-                if script or (adapt or production_mode) and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips):
+                timed = self.visual.get("image_narration", {})
+                cues = timed.get("cues", []) if timed.get("recording") == str(recording.path) else []
+                if not cues and ((self.visual.get("enabled") and self.visual.get("assets")) or script or (adapt or production_mode) and any(c.movie_audio and c.role not in {"Opening", "Ending"} for c in source_clips)):
                     try:
                         cues = narration.transcript(recording, parts, captions, self.cache, progress,
                                                     supplied_only=(adapt or production_mode) and native)
@@ -1890,6 +1962,11 @@ class Studio(QMainWindow):
                         if not adapt and not production_mode:
                             raise
                         notices.append("Narration timing cues were unavailable. Using imported narration boundaries where available.")
+                if self.visual.get("enabled") and self.visual.get("assets") and not cues:
+                    try:
+                        cues = narration.transcript(recording, parts, captions, self.cache, progress)
+                    except (OSError, RuntimeError, ValueError):
+                        notices.append("Import timed SRT or VTT narration in Visual Editor to place approved images.")
                 if adapt or production_mode:
                     picture, sections, schedule, length, aligned = adaptive.fit_recording(
                         recording, source_clips, movie, analysis, self.cache, gap, progress, script=script, cues=cues,
@@ -1949,7 +2026,9 @@ class Studio(QMainWindow):
                     self.highlights = [c for c in self.highlights if c not in clips and c not in active] + active
                 self.invalidate_preview()
                 self.refresh()
-                notices = self.voice_sync.get("notices", [])
+                notices = list(self.voice_sync.get("notices", []))
+                if self.visual.get("enabled"):
+                    notices.append(self.image_coverage_message())
                 self.statusBar().showMessage(" ".join(notices) or
                                              "Narration synchronized. Imported parts are marked on the Narration track.")
             else:
@@ -2132,11 +2211,16 @@ class Studio(QMainWindow):
             self, "Regenerate montage", "Replace the current timeline with a new selection?"
         ) != QMessageBox.StandardButton.Yes:
             return
+        if (not self.visual.get("enabled") and self.visual.get("movie_rights") in editorial.APPROVED
+                and any(asset.get("status") in editorial.APPROVED for asset in self.visual.get("assets", ()))):
+            self.record_edit()
+            self.visual = dict(self.visual, enabled=True)
         target = self.target.value()
         min_gap = self.source_gap.value()
         adapt = bool(self.adaptive_duration() and self.voice_recording)
         if self.adaptive_duration() and any(self.voice_parts) and not self.voice_recording:
-            raise ValueError("Measure the imported narration in Voice-over Manager before generating the adaptive picture.")
+            self.measure_voice(self.generate)
+            return
         if adapt and self.script:
             raise ValueError("Use AI Director or Merge & Synchronize to retain commentary-linked footage.")
         self.tabs.setCurrentIndex(1)
@@ -2182,10 +2266,11 @@ class Studio(QMainWindow):
             self.invalidate_preview()
             self.refresh()
             self.zoom(None)
-            if adapt:
+            if adapt or (self.visual.get("enabled") and any(self.voice_parts)):
                 self.process_voice("sync")
             else:
-                self.statusBar().showMessage("Review generated. Select a clip or play the complete montage.")
+                self.statusBar().showMessage(self.image_coverage_message() if self.visual.get("enabled")
+                                             else "Review generated. Select a clip or play the complete montage.")
 
         self.background("Analyzing and generating the review…", build, apply)
 
@@ -2334,6 +2419,9 @@ class Studio(QMainWindow):
         self.select_edit(index)
 
     def reorder(self, start, end):
+        if image := self.image_at_row(start):
+            self.edit_image_placement(image, image.path, self.entries[end].position)
+            return
         old, new = self.entries[start].edit_index, self.entries[end].edit_index
         if old != new:
             if self.clips[old].locked:
@@ -2423,10 +2511,12 @@ class Studio(QMainWindow):
         self.clip_role.setCurrentIndex({"Intro": 1, "Outro": 2}.get(entry.segment.role, 0) if entry else 0)
         still = next((item for item in self.image_slots if item.row <= row < item.row + item.count), None)
         if still:
+            self.audio_mode.setEnabled(False)
+            self.clip_role.setEnabled(False)
             self.inspector_details.setText(
                 f"IMAGE · {still.motion}\nMontage {clock(still.position / self.movie.fps)} · "
                 f"{float(still.frames / self.movie.fps):.2f} s\nNarration: {still.section}\n"
-                f"Rights: {still.status} · {still.license}\n{still.attribution}\n{still.url or 'Imported image'}")
+                f"{still.narration}\nRights: {still.status} · {still.license}\n{still.attribution}\n{still.url or 'Imported image'}")
         elif entry:
             fps = self.movie.fps
             clip = entry.segment
@@ -2449,15 +2539,26 @@ class Studio(QMainWindow):
                                            (entry.segment.role in {"Opening", "Ending"} or entry.segment.role.startswith("Highlight "))))
         self.replace_selected.setEnabled(bool(entry) and not locked)
         self.delete_selected.setEnabled(bool(entry) and not locked)
-        self.clip_tools["Lock or unlock clip"].setEnabled(bool(entry and not entry.segment.gap))
+        self.clip_tools["Lock or unlock clip"].setEnabled(bool(entry and not entry.segment.gap and not still))
         self.clip_tools["Lock or unlock clip"].setText("◆" if locked else "◇")
-        self.clip_tools["Trim start and end"].setEnabled(bool(entry and not entry.segment.gap) and not locked)
-        self.clip_tools["Split clip"].setEnabled(bool(entry and not entry.segment.gap) and not locked)
+        self.clip_tools["Trim start and end"].setEnabled(bool(entry and not entry.segment.gap) and not locked and not still)
+        self.clip_tools["Split clip"].setEnabled(bool(entry and not entry.segment.gap) and not locked and not still)
         self.clip_tools["Auto fill gap"].setEnabled(bool(entry and entry.segment.gap))
         if self.advanced.isVisible() and self.scene_filter.currentIndex() == 4:
             self.filter_scenes()
 
     def replace_clip(self):
+        if image := self.image_at_row(self.selected_row()):
+            from PySide6.QtWidgets import QInputDialog
+            candidates = [asset for asset in self.visual.get("assets", ()) if asset.get("status") in editorial.APPROVED
+                          and asset.get("path") not in {still.path for still in self.image_slots}]
+            if not candidates:
+                raise ValueError("Approve more images in Visual Editor before replacing this image.")
+            choices = [f"{number}. {asset['description']}" for number, asset in enumerate(candidates, 1)]
+            selected, ok = QInputDialog.getItem(self, "Replace image", "Approved image", choices, editable=False)
+            if ok:
+                self.edit_image_placement(image, candidates[choices.index(selected)]["path"], image.position)
+            return
         index = self.entries[self.selected_row()].edit_index
         clip = self.clips[index]
         if clip.locked:
@@ -2512,6 +2613,9 @@ class Studio(QMainWindow):
         self.select_edit(index)
 
     def delete_clip(self):
+        if image := self.image_at_row(self.selected_row()):
+            self.edit_image_placement(image)
+            return
         entry = self.entries[self.selected_row()]
         clip = self.clips[entry.edit_index]
         if clip.locked:
@@ -2632,6 +2736,12 @@ class Studio(QMainWindow):
                             [edited, adaptive.placeholder(replace(clip, start=point))]))
 
     def move_clip(self, delta):
+        row = self.selected_row()
+        if image := self.image_at_row(row):
+            destination = image.row + (image.count if delta > 0 else -1)
+            if 0 <= destination < len(self.entries):
+                self.edit_image_placement(image, image.path, self.entries[destination].position)
+            return
         index = self.entries[self.selected_row()].edit_index
         destination = index + delta
         if 0 <= destination < len(self.clips):

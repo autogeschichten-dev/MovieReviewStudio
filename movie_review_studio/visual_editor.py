@@ -6,11 +6,20 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QSpinBox, QVBoxLayout)
+                               QLineEdit, QListView, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout,
+                               QAbstractItemView)
 
 from . import editorial, image_providers, image_research, narration
 from .ai_settings import settings as ai_settings
 from .media import identity
+
+
+class ThumbnailGallery(QListWidget):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.viewport().width()
+        columns = max(4, min(6, width // 160))
+        self.setGridSize(QSize(max(85, width // columns - 2), 123))
 
 
 def open_visual_editor(studio, *, research_now=False):
@@ -21,6 +30,7 @@ def open_visual_editor(studio, *, research_now=False):
     form = QFormLayout()
     layout.addLayout(form)
     config = studio.visual
+    rejected_urls = set(config.get("rejected_image_urls", ()))
     assets = [dict(row) for row in config.get("assets", [])]
     film = studio.film_card.copy()
     image_narration = config.get("image_narration", {}).copy()
@@ -55,8 +65,18 @@ def open_visual_editor(studio, *, research_now=False):
     listing.setIconSize(QSize(94, 54))
     layout.addWidget(listing, 1)
 
+    available = QLabel()
+    form.addRow(available)
+
     def refresh():
         listing.clear()
+        signatures = set()
+        for asset in assets:
+            if (asset.get("status") in editorial.APPROVED and asset.get("note")
+                    and image_research.asset_eligible(asset, film) and Path(asset.get("path", "")).is_file()):
+                signatures.add(asset.get("signature", asset["path"]))
+        count = len(signatures)
+        available.setText(f"{count} approved images · approximately {count * 5}–{count * 8} s before narration matching.")
         for asset in assets:
             item = f"{asset['description']} · {asset['status']} · {asset.get('license') or 'License not recorded'}"
             if not image_research.asset_eligible(asset, film):
@@ -193,18 +213,25 @@ def open_visual_editor(studio, *, research_now=False):
 
     def review(results):
         rows, status = results
+        rows = [row for row in rows if row["download"] not in rejected_urls]
         if not dialog.isVisible():
             return
         chooser = QDialog(dialog)
         chooser.setWindowTitle("Online image results")
-        chooser.resize(720, 520)
+        chooser.resize(920, 600)
         box = QVBoxLayout(chooser)
         summary = QLabel("\n".join(f"{name} · {value}" for name, value in status.items()))
         summary.setTextFormat(Qt.TextFormat.PlainText)
         summary.setWordWrap(True)
         box.addWidget(summary)
-        candidates = QListWidget()
-        candidates.setIconSize(QSize(94, 54))
+        candidates = ThumbnailGallery()
+        candidates.setIconSize(QSize(150, 85))
+        candidates.setViewMode(QListView.ViewMode.IconMode)
+        candidates.setResizeMode(QListView.ResizeMode.Adjust)
+        candidates.setMovement(QListView.Movement.Static)
+        candidates.setGridSize(QSize(166, 123))
+        candidates.setWordWrap(True)
+        candidates.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         box.addWidget(candidates, 1)
         details = QLabel()
         details.setTextFormat(Qt.TextFormat.PlainText)
@@ -218,7 +245,9 @@ def open_visual_editor(studio, *, research_now=False):
         box.addWidget(feedback)
         studio.statusBar().messageChanged.connect(feedback.setText)
         for row in rows:
-            candidates.addItem(f"{row['description']} · {row['provider']}")
+            item = QListWidgetItem(f"{row.get('category', 'image')} · {row['provider']}\n{row.get('resolution', 'Resolution unknown')} · {row.get('license') or 'Rights unknown'}")
+            item.setToolTip(row["description"])
+            candidates.addItem(item)
 
         def selected():
             index = candidates.currentRow()
@@ -226,36 +255,104 @@ def open_visual_editor(studio, *, research_now=False):
                 return
             row = rows[index]
             details.setText(f"{row['url']}\n{row.get('license') or 'Rights unknown'} · Awaiting approval"
+                            + f"\n{row.get('relevance', row.get('subject') or row.get('category', 'Image'))}"
                             + (f"\n{row['attribution']}" if row.get("attribution") else ""))
             thumbnail.clear()
 
-        def load_thumbnail():
+        def load_thumbnails(progress):
+            for index, row in enumerate(rows):
+                progress(f"Loading thumbnails · {index + 1}/{len(rows)}")
+                try:
+                    path = image_providers.image_path(studio.cache, row, thumbnail=True)
+                except (ValueError, OSError):
+                    continue
+                progress({"gallery_thumbnail": (index, str(path))})
+
+        def preview_full():
             index = candidates.currentRow()
             if index < 0:
                 return
 
             def display(path):
                 if chooser.isVisible():
-                    candidates.item(index).setIcon(QIcon(str(path)))
-                    if candidates.currentRow() == index:
-                        thumbnail.setPixmap(QPixmap(str(path)))
+                    view = QDialog(chooser)
+                    view.setWindowTitle("Image preview")
+                    layout = QVBoxLayout(view)
+                    image = QLabel()
+                    image.setPixmap(QPixmap(str(path)).scaled(
+                        960, 620, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    layout.addWidget(image)
+                    view.exec()
 
-            studio.background("Loading image thumbnail…",
-                              lambda progress: image_providers.image_path(
-                                  studio.cache, rows[index], thumbnail=True, progress=progress), display)
+            studio.background("Fetching full image preview…",
+                              lambda progress: image_providers.image_path(studio.cache, rows[index], progress=progress),
+                              display)
+
+        def reject_selected():
+            for item in candidates.selectedItems():
+                row = candidates.row(item)
+                rejected_urls.add(rows[row]["download"])
+                item.setHidden(True)
 
         candidates.currentRowChanged.connect(selected)
         candidates.setCurrentRow(0)
         controls = QHBoxLayout()
-        preview_button = studio.button("Load thumbnail", load_thumbnail)
-        approve_button = studio.button("Download and review rights", chooser.accept)
-        for control in (preview_button, approve_button):
-            control.setEnabled(bool(rows))
-            controls.addWidget(control)
-        controls.addWidget(studio.button("Close", chooser.reject))
+        for title, callback in (("Preview full image", preview_full), ("Reject selected", reject_selected),
+                                ("Download and review rights", chooser.accept), ("Close", chooser.reject)):
+            button = studio.button(title, callback)
+            button.setEnabled(bool(rows) or title == "Close")
+            controls.addWidget(button)
+        cancel = QPushButton("Cancel download")
+        cancel.clicked.connect(studio.cancel_operation)
+        controls.addWidget(cancel)
         box.addLayout(controls)
-        if chooser.exec() == QDialog.DialogCode.Accepted and candidates.currentRow() >= 0:
-            download_result(rows[candidates.currentRow()])
+
+        def thumbnails():
+            def display(message):
+                if chooser.isVisible():
+                    index, path = message["gallery_thumbnail"]
+                    candidates.item(index).setIcon(QIcon(path))
+            studio.background("Loading gallery thumbnails…", load_thumbnails, lambda _: None,
+                              on_observation=display)
+
+        if rows:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, chooser, lambda: studio.perform(thumbnails))
+        if chooser.exec() != QDialog.DialogCode.Accepted:
+            return
+        selection = [rows[candidates.row(item)] for item in candidates.selectedItems() if not item.isHidden()]
+        if len(selection) == 1:
+            download_result(selection[0])
+        elif selection:
+            choice, ok = QInputDialog.getItem(dialog, "Approve selected images", "Shared rights status",
+                                              ["authorized", "documented exception"], editable=False)
+            if not ok:
+                return
+            note, ok = QInputDialog.getText(dialog, "Approve selected images",
+                                          "Permission or exception basis that applies to every selected image")
+            if not ok or not note.strip():
+                return
+
+            def download_batch(progress):
+                downloaded, errors = [], []
+                for index, row in enumerate(selection, 1):
+                    progress(f"Downloading approved image · {index}/{len(selection)}")
+                    try:
+                        data = image_providers.download(studio.cache, row, progress)
+                    except (ValueError, OSError) as error:
+                        errors.append(str(error))
+                        continue
+                    downloaded.append(dict(data, status=choice, note=note.strip()))
+                return downloaded, errors
+
+            def completed(result):
+                downloaded, errors = result
+                if dialog.isVisible():
+                    assets.extend(downloaded)
+                    refresh()
+                    activity.setText(f"{len(downloaded)} images approved and downloaded · {len(errors)} failed."
+                                     + (" " + errors[0] if errors else ""))
+            studio.background("Downloading approved images…", download_batch, completed)
 
     def research(missing_only=False):
         spoken = image_narration.get("cues") or cues
@@ -303,7 +400,8 @@ def open_visual_editor(studio, *, research_now=False):
         QTimer.singleShot(0, dialog, lambda: studio.perform(lambda: research(missing_only=not research_now)))
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return
-    result = dict(enabled=enabled.isChecked(), coverage=coverage.value(), assets=assets,
+    result = dict(config, enabled=enabled.isChecked(), coverage=coverage.value(), assets=assets,
+                  rejected_image_urls=sorted(rejected_urls),
                   automatic_research=automatic.isChecked(), image_narration=image_narration)
     for name, (status, note) in rights.items():
         result[f"{name}_rights"] = status.currentText()
@@ -315,3 +413,5 @@ def open_visual_editor(studio, *, research_now=False):
     studio.record_edit()
     studio.visual = result
     studio.regenerate_visual(record=False)
+    if studio.visual.get("enabled") and studio.clips and studio.voice_sync_valid():
+        studio.auto_place_images()

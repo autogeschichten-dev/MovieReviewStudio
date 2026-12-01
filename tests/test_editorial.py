@@ -132,6 +132,8 @@ class EditorialExportTests(TestCase):
                 render.render(*args, destination=baseline, fitted_duration=True, branding=brand, card=card)
             self.assertEqual(report["image_coverage"]["image_coverage"], 20)
             self.assertEqual(report["actual_video_frames"], 375)
+            self.assertEqual(len(report["decoded_image_checks"]), 3)
+            self.assertTrue(all(len(item["sample_offsets"]) == 3 for item in report["decoded_image_checks"]))
             self.assertEqual(report["video_audio_delta_seconds"], 0)
             self.assertEqual(report["decoded_black_intervals"], [])
             self.assertGreater(report["film_overlay"]["matched_pixels"], 100)

@@ -79,6 +79,7 @@ class Still:
     status: str
     license: str
     attribution: str
+    narration: str = ""
 
 
 def image_signature(path):
@@ -171,12 +172,15 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
 
     matches = []
     seen = []
+    pinned = config.get("image_positions", {})
+    suppressed = set(config.get("excluded_images", ()))
+    occupied = set(pinned.values())
     for image in config.get("assets", []):
-        if (image.get("status") not in APPROVED or not Path(image.get("path", "")).is_file()
+        if (image.get("path") in suppressed or image.get("status") not in APPROVED or not Path(image.get("path", "")).is_file()
                 or not asset_eligible(image, film)):
             continue
         researched = bool(image.get("category"))
-        if researched and not timed:
+        if researched and (not image.get("note") or not timed):
             continue
         signature = image.get("signature")
         if signature is not None and any((signature ^ prior).bit_count() <= 8 for prior in seen):
@@ -188,6 +192,13 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
         tags = words(image.get("description", ""))
         options = []
         for row, stop, start, length, section, spoken in opportunities:
+            position = start + (brand_frames if start >= brand_at else 0)
+            desired = pinned.get(image["path"])
+            if desired is None and any(position < end and start < position + length
+                                       for start, end in config.get("excluded_image_ranges", ())):
+                continue
+            if (desired is not None and position != desired) or (desired is None and position in occupied):
+                continue
             if assigned and not timed and section != assigned:
                 continue
             score = len(tags & words(section.text)) if section else 0
@@ -207,28 +218,42 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
         if options:
             matches.append((image, options))
 
-    chosen = []
-    covered = 0
-    typical = median(item[3] for item in opportunities) if opportunities else 6 * fps
-    desired_count = max(1, round(target / typical))
-    while matches and covered < target:
-        # Spread placements over the whole edit, including when only a few sections have imagery.
-        desired = total * (len(chosen) + .5) / max(desired_count, len(chosen) + 1)
-        options = [(abs(start - desired) / total - min(score, 10) * .02, n, row, stop, start, length, section)
-                   for n, (_, items) in enumerate(matches) for row, stop, start, length, section, score in items
-                   if all(stop < other.row or row > other.row + other.count for other in chosen)
-                   and (covered + length) * 100 <= total * upper]
-        if not options:
-            break
-        _, n, row, stop, start, length, section = min(options, key=lambda item: item[:6])
-        image, _ = matches.pop(n)
-        position = start + (brand_frames if start >= brand_at else 0)
-        chosen.append(Still(row, stop - row, position, length, image["path"], image.get("motion", MOTIONS[0]),
-                            section.id if section and image.get("section") != "Manual narration match"
-                            else image.get("section") or image.get("subject") or "Timed narration",
-                            image.get("url", ""), image["status"],
-                            image.get("license", ""), image.get("attribution", "")))
-        covered += length
+    def schedule(favor_duration, candidates):
+        matches = candidates.copy()
+        chosen = []
+        covered = 0
+        typical = median(item[3] for item in opportunities) if opportunities else 6 * fps
+        desired_count = max(1, round(target / typical))
+        while matches and (covered < target or any(image["path"] in pinned for image, _ in matches)):
+            # Spread placements over the whole edit, including when only a few sections have imagery.
+            desired = total * (len(chosen) + .5) / max(desired_count, len(chosen) + 1)
+            options = [((-3 if matches[n][0]["path"] in pinned else 0) + abs(start - desired) / total - min(score, 10) * .02 - favor_duration * float(length / fps), n, row, stop, start, length, section)
+                       for n, (_, items) in enumerate(matches) for row, stop, start, length, section, score in items
+                       if all(stop < other.row or row > other.row + other.count for other in chosen)
+                       and (covered + length) * 100 <= total * upper]
+            if not options:
+                break
+            _, n, row, stop, start, length, section = min(options, key=lambda item: item[:6])
+            image, _ = matches.pop(n)
+            position = start + (brand_frames if start >= brand_at else 0)
+            chosen.append(Still(row, stop - row, position, length, image["path"], image.get("motion", MOTIONS[0]),
+                                section.id if section and image.get("section") != "Manual narration match"
+                                else image.get("section") or image.get("subject") or "Timed narration",
+                                image.get("url", ""), image["status"],
+                                image.get("license", ""), image.get("attribution", ""),
+                                next((text for r, end, _, _, _, text in opportunities if r == row and end == stop), "")
+                                or (section.text if section else "")))
+            covered += length
+        return chosen, covered
+
+    chosen, covered = schedule(0, matches)
+    if covered * 100 < total * lower:
+        for preference in (.12, .32, 1.0):
+            alternative, length = schedule(preference, matches)
+            if length > covered:
+                chosen, covered = alternative, length
+            if covered * 100 >= total * lower:
+                break
     coverage = 100 * covered / total
     stats.update(image_frames=covered, image_coverage=coverage)
     if strict and not lower <= coverage <= upper:
@@ -241,12 +266,12 @@ def commons(cache, query, *, scope=""):
     """Discover Commons originals with provenance. Approval remains an editorial decision."""
     if not query.strip():
         return []
-    key = sha256(f"v2:{scope}:{query.strip()}".encode()).hexdigest()
+    key = sha256(f"v3:{scope}:{query.strip()}".encode()).hexdigest()
     saved = cache / f"commons-{key}.json"
     if saved.is_file():
         return loads(saved.read_text(encoding="utf-8"))
     parameters = dict(action="query", generator="search", gsrnamespace=6, gsrsearch=query + " filetype:bitmap",
-                      gsrlimit=18, prop="imageinfo", iiprop="url|extmetadata", iiurlwidth=1600, format="json", maxlag=5)
+                      gsrlimit=18, prop="imageinfo", iiprop="url|size|extmetadata", iiurlwidth=1600, format="json", maxlag=5)
     url = "https://commons.wikimedia.org/w/api.php?" + urlencode(parameters)
     from .image_providers import request_json
     payload = request_json(url)
@@ -259,7 +284,7 @@ def commons(cache, query, *, scope=""):
         def field(key):
             from html import unescape
             return unescape(re.sub(r"<[^>]+>", "", metadata.get(key, {}).get("value", ""))).strip()
-        rows.append(dict(title=page.get("title", ""), categories=field("Categories"), description=field("ImageDescription")[:450] or page.get("title", "").removeprefix("File:"), url=info.get("descriptionurl", ""),
+        rows.append(dict(title=page.get("title", ""), categories=field("Categories"), resolution=f"{info.get('width', '?')} × {info.get('height', '?')}", description=field("ImageDescription")[:450] or page.get("title", "").removeprefix("File:"), url=info.get("descriptionurl", ""),
                          download=info.get("url", ""), thumbnail=info.get("thumburl", ""), license=field("LicenseShortName"),
                          license_url=field("LicenseUrl"), attribution=field("Artist"), status="unknown"))
     atomic_json(saved, rows)

@@ -93,7 +93,9 @@ def tmdb_images(cache, film, key, *, probe=False):
         raise ValueError("Add a TMDB API key in Film Information Manager.")
     if probe:
         request_json("https://api.themoviedb.org/3/configuration?" + urlencode({"api_key": key}))
-    details = production.tmdb_details(cache, key, imdb=film.get("imdb_id", ""), tmdb=film.get("tmdb_id", ""))
+    details = production.tmdb_details(cache, key, imdb=film.get("imdb_id", ""), tmdb=film.get("tmdb_id", ""),
+                                      title=film.get("title", ""), year=image_research.release_year(film),
+                                      requester=request_json)
     if (image_research.release_year(details) != image_research.release_year(film)
             or not ({image_research.normalize(film.get(name, "")) for name in ("title", "original_title")}
                     & {image_research.normalize(details.get(name, "")) for name in ("title", "original_title")} - {""})):
@@ -102,11 +104,12 @@ def tmdb_images(cache, film, key, *, probe=False):
     data = request_json(f"https://api.themoviedb.org/3/movie/{movie_id}/images?" + urlencode({"api_key": key}))
     rows = []
     for group, category, label in (("backdrops", "stills", "Film still or backdrop"), ("posters", "publicity", "Poster")):
-        for entry in data.get(group, ())[:12]:
+        for entry in data.get(group, ())[:40]:
             path = entry.get("file_path", "")
             if not re.fullmatch(r"/[\w.-]+\.(?:jpg|jpeg|png|webp)", path, re.I):
                 continue
-            rows.append(dict(description=f"{film['title']} · {label}", category=category, subject="",
+            rows.append(dict(description=f"{film['title']} · {label}", category=category, subject="", relevance="Verified TMDB film ID",
+                             resolution=f"{entry.get('width', '?')} × {entry.get('height', '?')}",
                              url=f"https://www.themoviedb.org/movie/{movie_id}/images/{group}",
                              download=f"https://image.tmdb.org/t/p/original{path}",
                              thumbnail=f"https://image.tmdb.org/t/p/w342{path}", provider=TMDB,
@@ -129,7 +132,7 @@ def openverse(cache, query, *, scope=""):
         thumb = item.get("thumbnail") or ""
         rows.append(dict(title=item.get("title") or "", description=item.get("title") or "Licensed image",
                          url=item["foreign_landing_url"], download=item["url"], thumbnail=thumb, provider=OPENVERSE,
-                         license=item["license"].upper(), license_url=item.get("license_url") or "",
+                         resolution=f"{item.get('width', '?')} × {item.get('height', '?')}", license=item["license"].upper(), license_url=item.get("license_url") or "",
                          attribution=item.get("creator") or "", status="unknown"))
     production.atomic_json(path, rows)
     return rows
@@ -137,12 +140,13 @@ def openverse(cache, query, *, scope=""):
 
 def discovery(cache, film, cues, assets, key, progress, *, missing_only=False):
     rows, status = [], {}
+    rejected = {}
     providers = (
         (COMMONS, lambda: image_research.research(cache, film, cues, assets, editorial.commons, progress,
-                                                missing_only=missing_only)),
+                                                missing_only=missing_only, rejected=rejected)),
         (TMDB, lambda: tmdb_images(cache, film, key)),
         (OPENVERSE, lambda: image_research.research(cache, film, cues, assets, openverse, progress,
-                                                  missing_only=missing_only)),
+                                                  missing_only=missing_only, rejected=rejected)),
     )
     known = {row.get("download") for row in assets}
     for name, search in providers:
@@ -160,9 +164,13 @@ def discovery(cache, film, cues, assets, key, progress, *, missing_only=False):
             if row["download"] not in known:
                 rows.append(dict(row, provider=name, status="unknown"))
                 known.add(row["download"])
-        if missing_only and rows:
-            break
-    return rows, status
+    priority = {"stills": 0, "publicity": 0, "behind the scenes": 1, "director": 2, "actor": 2}
+    rows.sort(key=lambda row: priority.get(row.get("category"), 3))
+    status["Results"] = (f"{sum(row.get('category') in image_research.FILM_CATEGORIES for row in rows)} film-specific · "
+                         f"{sum(row.get('category') not in image_research.FILM_CATEGORIES for row in rows)} contextual")
+    if rejected:
+        status["Rejected"] = " · ".join(f"{count} {reason}" for reason, count in sorted(rejected.items()))
+    return rows[:80], status
 
 
 def connections(key, progress):

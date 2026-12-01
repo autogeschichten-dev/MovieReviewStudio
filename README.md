@@ -83,6 +83,15 @@ ineligible when the film identity changes. To place researched images, **Merge &
 the narration, then choose **Transcribe narration** or **Import timed narration text…**
 for an SRT or VTT file on the merged recording clock, before branding and native-audio gaps.
 
+### Automatic image placement
+
+Review candidates in the thumbnail gallery and approve them with a documented reuse basis.
+Fast Montage uses the approved assets automatically when the project has movie reuse
+rights and synchronized narration. Use **Auto Place Approved Images** to refresh an
+existing montage. The timeline inspector shows the matched narration, duration, and motion.
+Use Replace, Delete, or drag an image to another matching narration interval. Export reports
+actual image coverage and verifies the first, middle, and last frame of each scheduled animation.
+
 ## V3 AI Director
 
 **Fast Montage** remains available offline with the same FFmpeg editor and export workflow. **AI Director…** adds a script-driven workflow with Cultural Stories + Life Lessons as the default, separate Cultural Stories, Life Lessons and Psychological Analysis modes, and Custom Script for UTF-8 TXT or pasted text. Choose English, German or Spanish before generating a draft. Inspect the draft against its source evidence, apply edits, then approve the script. The script picker seeks the montage. When changing a linked clip, use **Link clip** and enter the evidence for the new association. Editing footage or script text invalidates a rendered narration bed; make or align the voice again after approving the edit.

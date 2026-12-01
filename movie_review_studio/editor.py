@@ -26,6 +26,15 @@ def thumbnail(cache, key, start):
     return QPixmap(str(thumbnail_path(cache, key, start)))
 
 
+@lru_cache(maxsize=160)
+def still_thumbnail(path):
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QImageReader
+    reader = QImageReader(path)
+    reader.setScaledSize(reader.size().scaled(QSize(180, 104), Qt.AspectRatioMode.KeepAspectRatio))
+    return QPixmap.fromImage(reader.read())
+
+
 class SceneModel(QAbstractListModel):
     def __init__(self, studio):
         super().__init__(studio)
@@ -234,7 +243,11 @@ class Timeline(QWidget):
             box = QRectF(left, 28, max(1, right - left - 1), 51)
             painter.fillRect(box, QColor("#387c85"))
             painter.setPen(QColor("#ffffff"))
-            painter.drawText(box.adjusted(4, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, "IMAGE")
+            image = still_thumbnail(still.path)
+            if not image.isNull() and box.width() > 24:
+                painter.drawPixmap(QRectF(left + 2, 30, min(82, box.width() - 4), 46), image, QRectF(image.rect()))
+            painter.drawText(box.adjusted(4, 0, -3, -3), Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight,
+                             f"IMAGE · {float(still.frames / self.studio.movie.fps):.1f} s · {still.motion}")
 
     def paint_waveforms(self, painter, rect, regions, peaks, y, color):
         fps = float(self.studio.movie.fps)

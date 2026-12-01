@@ -53,6 +53,42 @@ def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, f
         raise RuntimeError(f"Expected {clip.frames} frames at source frame {clip.start}, got {frames}.")
 
 
+def verify_stills(path, samples, graphic, layout, overlay_start, overlay_frames):
+    """Compare each image's first, middle and last decoded frames with its source animation."""
+    import numpy as np
+
+    def decode(source, indices):
+        selected = "+".join(f"eq(n\\,{frame})" for frame in indices)
+        pixels = ffmpeg("-i", str(source), "-an", "-vf", f"select={selected},scale=96:54",
+                        "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo",
+                        "-threads", "1", "pipe:1", binary=True)
+        if len(pixels) != len(indices) * 96 * 54 * 3:
+            raise ValueError("The decoder could not verify the scheduled image frames.")
+        return np.frombuffer(pixels, np.uint8).reshape(-1, 54, 96, 3).astype(np.int16)
+
+    offsets = [[0, still.frames // 2, still.frames - 1] for still, _ in samples]
+    global_frames = [still.position + frame for (still, _), indices in zip(samples, offsets) for frame in indices]
+    decoded = decode(path, global_frames)
+    result = []
+    for index, ((still, part), indices) in enumerate(zip(samples, offsets)):
+        expected = decode(part, indices)
+        errors = []
+        for local, frame in enumerate(indices):
+            actual = decoded[index * 3 + local]
+            difference = np.abs(actual - expected[local])
+            mask = np.ones((54, 96), dtype=bool)
+            if graphic and overlay_start <= still.position + frame < overlay_start + overlay_frames:
+                x0, x1 = int(graphic.x * 96 / layout[0]) - 4, int((graphic.x + graphic.w) * 96 / layout[0]) + 5
+                y0, y1 = int(graphic.y * 54 / layout[1]) - 4, int((graphic.y + graphic.h) * 54 / layout[1]) + 5
+                mask[max(0, y0):y1, max(0, x0):x1] = False
+            errors.append(float(difference[mask].mean()))
+        if max(errors) > 14:
+            raise ValueError(f"Decoded image at frame {still.position} differs from its scheduled animation.")
+        result.append({"start_frame": still.position, "frames": still.frames, "sample_offsets": indices,
+                       "max_pixel_error": max(errors), "motion": still.motion})
+    return result
+
+
 def render_still(movie, still, destination, preview):
     from PySide6.QtGui import QImage, QImageReader
     from .editorial import subject_anchor
@@ -423,6 +459,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         listing = []
         previous_us = 0
         brand_added = 0
+        image_samples = []
         still_slots = {still.row + 1: still for still in stills}
         still_covered = {row for still in stills for row in range(still.row + 2, still.row + still.count + 1)}
         for index, entry in enumerate(entries, 1):
@@ -445,6 +482,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             if still:
                 stage(f"Animating image · {still.section}")
                 render_still(movie, still, part, preview_quality)
+                image_samples.append((still, part))
             elif preview and cached.is_file():
                 shutil.copyfile(cached, part)
             else:
@@ -510,6 +548,10 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                        "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
                 intermediate = output
                 verify_output(intermediate, clock, diagnostics)
+        if not preview and image_samples:
+            stage("Verifying every scheduled image in the decoded MP4…")
+            diagnostics["decoded_image_checks"] = verify_stills(
+                intermediate, image_samples, graphic, dimensions(movie, preview_quality), overlay_start, overlay_frames)
         if not preview:
             stage("Scanning the decoded MP4 for black footage…")
             export_footage.verify_black(intermediate, clock,
