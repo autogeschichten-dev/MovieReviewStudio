@@ -53,12 +53,20 @@ def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, f
         raise RuntimeError(f"Expected {clip.frames} frames at source frame {clip.start}, got {frames}.")
 
 
+def frame_selection(indices):
+    """Keep FFmpeg's expression depth logarithmic for production-length edits."""
+    if len(indices) == 1:
+        return f"eq(n\\,{indices[0]})"
+    middle = len(indices) // 2
+    return f"({frame_selection(indices[:middle])}+{frame_selection(indices[middle:])})"
+
+
 def verify_stills(path, samples, graphic, layout, overlay_start, overlay_frames):
     """Compare each image's first, middle and last decoded frames with its source animation."""
     import numpy as np
 
     def decode(source, indices):
-        selected = "+".join(f"eq(n\\,{frame})" for frame in indices)
+        selected = frame_selection(indices)
         pixels = ffmpeg("-i", str(source), "-an", "-vf", f"select={selected},scale=96:54",
                         "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo",
                         "-threads", "1", "pipe:1", binary=True)
