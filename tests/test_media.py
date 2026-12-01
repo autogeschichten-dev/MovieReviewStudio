@@ -59,8 +59,9 @@ class MediaTests(unittest.TestCase):
         analysis = analyze(media, self.root, messages.append)
         self.assertEqual(analysis.frames, 96)
         self.assertTrue(any(clip.end == 36 for clip in analysis.candidates))
-        self.assertTrue(any(clip.start == 36 for clip in analysis.candidates))
-        self.assertTrue(all(clip.end <= 72 for clip in analysis.candidates))
+        self.assertTrue(any(row["start"] == 36 and row["end"] == 72 and row["classification"] == "TEST_PATTERN"
+                            for row in analysis.rejected))
+        self.assertTrue(all(clip.end <= 36 for clip in analysis.candidates))
         self.assertTrue(all(thumbnail_path(self.root, identity(movie), clip.start).is_file()
                             for clip in analysis.candidates))
         self.assertEqual(analysis, analyze(media, self.root, messages.append))
