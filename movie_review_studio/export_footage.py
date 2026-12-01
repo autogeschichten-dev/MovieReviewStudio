@@ -19,32 +19,36 @@ def face_detector():
 
 def inspect_fragment(movie, clip, source_frames):
     size = (320, 180)
-    raw = ffmpeg(*video_seek(movie, clip.start), "-map", "0:v:0", "-an", "-sn",
-                 "-vf", f"scale={size[0]}:{size[1]},format=gray", "-frames:v", str(clip.frames),
-                 "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-threads", "1",
-                 "pipe:1", binary=True)
-    expected = clip.frames * size[0] * size[1]
+    try:
+        raw = ffmpeg("-xerror", *video_seek(movie, clip.start), "-map", "0:v:0", "-an", "-sn",
+                     "-vf", f"scale={size[0]}:{size[1]}", "-frames:v", str(clip.frames),
+                     "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-threads", "1",
+                     "pipe:1", binary=True)
+    except RuntimeError:
+        return "DECODE_ERROR"
+    expected = clip.frames * size[0] * size[1] * 3
     if len(raw) != expected:
         return "INCOMPLETE_SOURCE"
-    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0])
-    # Output is full-range grayscale. Only discard nearly uniform black here.
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0], 3)
+    pixels = np.stack([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames])
     for gray in pixels:
         if np.mean(gray <= 14) >= .995 and np.std(gray) < 8:
             return "BLACK_FRAME"
     step = max(1, round(movie.fps / 5))
-    evidence = [footage.observe(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
-                for gray in pixels[::step]]
+    evidence = [footage.observe(frame) for frame in frames[::step]]
     face = False
     if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
         detector = face_detector()
         face = not detector.empty() and any(len(detector.detectMultiScale(
             pixels[index], 1.18, 4, minSize=(25, 25))) for index in {0, clip.frames // 2})
     category, _ = footage.classify(evidence, boundary=clip.start < source_frames * .12,
-                                   tail=clip.start >= source_frames * .78, has_faces=face)
+                                   tail=clip.start >= source_frames * .78, has_faces=face,
+                                   readable_text=footage.recognize(frames[clip.frames // 2])
+                                   if not face and any(item.flat and item.central_text for item in evidence) else "")
     return None if category == "CLEAN_MOVIE_SCENE" else category
 
 
-def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress):
+def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, nonlinear=False):
     result = list(clips)
     screened = {}
     rejected = getattr(analysis, "rejected", ())
@@ -71,7 +75,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress):
             raise ValueError(f"Clip {i + 1} contains {reason.lower().replace('_', ' ')}. Replace this protected "
                              "or legacy edit in Smart Editor before exporting.")
         other = [clip for index, clip in enumerate(result) if index != i]
-        ordered = all(a.start <= b.start for a, b in zip(result, result[1:]))
+        ordered = not nonlinear and all(a.start <= b.start for a, b in zip(result, result[1:]))
         lo = other[i-1].end if ordered and i else 0
         hi = other[i].start if ordered and i < len(other) else analysis.frames
         candidates = sorted(

@@ -53,6 +53,35 @@ def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, f
         raise RuntimeError(f"Expected {clip.frames} frames at source frame {clip.start}, got {frames}.")
 
 
+def render_still(movie, still, destination, preview):
+    from .editorial import subject_anchor
+
+    width, height = dimensions(movie, preview)
+    anchor_x, anchor_y = subject_anchor(still.path)
+    # Oversample the canvas so that subpixel movement survives zoompan's integer crop.
+    ease = f"(0.5-0.5*cos(PI*on/{max(1, still.frames - 1)}))"
+    zoom, x, y = {
+        "Push in": (f"1+0.10*{ease}", f"{anchor_x:.4f}", f"{anchor_y:.4f}"),
+        "Pull out": (f"1.10-0.10*{ease}", f"{anchor_x:.4f}", f"{anchor_y:.4f}"),
+        "Pan across": ("1.10", f"({anchor_x:.4f}-0.2)+0.4*{ease}", f"{anchor_y:.4f}"),
+        "Tilt up": ("1.10", f"{anchor_x:.4f}", f"({anchor_y:.4f}+0.2)-0.4*{ease}"),
+    }.get(still.motion, ("1.06", "0.5", "0.48"))
+    filters = (
+        f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width * 2}:{height * 2}:(iw-ow)*{anchor_x:.4f}:(ih-oh)*{anchor_y:.4f},setsar=1,"
+        f"zoompan=z='{zoom}':x='(iw-iw/zoom)*({x})':y='(ih-ih/zoom)*({y})':"
+        f"d={still.frames}:s={width}x{height}:fps={movie.fps},format=yuv420p"
+    )
+    ffmpeg("-filter_threads", "2", "-i", still.path, "-map", "0:v:0", "-an", "-vf", filters,
+           "-frames:v", str(still.frames), "-c:v", "libx264", "-threads", "3",
+           "-preset", "ultrafast" if preview else "fast", "-crf", "25" if preview else "17",
+           "-bf", "0", "-video_track_timescale", str(movie.fps.numerator), str(destination))
+    count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                    "stream=nb_frames", "-of", "csv=p=0", str(destination)]).strip()
+    if count != str(still.frames):
+        raise ValueError(f"Image animation produced {count} frames instead of {still.frames}.")
+
+
 def audio_spans(clips: list[Clip]) -> list[tuple[bool, int, int]]:
     spans = []
     cursor = 0
@@ -278,7 +307,7 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output, 
 def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | None,
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
-           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False) -> Path:
+           branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False, visual=None, sections=()) -> Path:
     preview = destination is None
     preview_quality = preview or overlay_test
     if has_picture_gap(clips):
@@ -296,6 +325,17 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     def stage(message):
         diagnostics["stage"] = message
         progress(message)
+    from .editorial import plan, region, REGIONS
+    if visual and visual.get("enabled") and not preview and not overlay_test:
+        if not voice:
+            raise ValueError("Import the complete narration before exporting a non-linear film essay.")
+        if any(clip.highlight for clip in clips):
+            raise ValueError("Replace legacy audio passages with native original audio on the matching movie clips.")
+    stills, stats = plan(clips, movie.fps, branding, visual or {}, sections, min_gap,
+                         strict=not preview and not overlay_test)
+    if visual and visual.get("enabled"):
+        diagnostics["image_coverage"] = stats
+        diagnostics["image_segments"] = [vars(still) for still in stills]
     graphic = None
     if overlay_test:
         overlay_start = round(movie.fps * 2)
@@ -311,15 +351,31 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     movie = replace(movie, offset=analysis.offset)
     if not preview:
         stage("Validating selected source footage…")
-        clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress)
+        clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
+                                     nonlinear=bool(visual and visual.get("enabled")))
+        if stills:
+            from .model import adjacent_conflict
+            entries = timeline_entries(clips, movie.fps)
+            hidden = {row for still in stills for row in range(still.row, still.row + still.count)}
+            visible = [entry.segment for row, entry in enumerate(entries) if row not in hidden]
+            if not any(a.start > b.start for a, b in zip(visible, visible[1:])):
+                raise ValueError("The visible movie clips remain in source order. Regenerate the non-linear visual timeline.")
+            diagnostics["visible_movie_regions"] = {name: sum(region(clip, analysis.frames) == number for clip in visible)
+                                                     for number, name in enumerate(REGIONS)}
+            for still in stills:
+                stop = still.row + still.count
+                if still.row and stop < len(entries) and adjacent_conflict(
+                        entries[still.row - 1].segment, entries[stop].segment, movie.fps, min_gap):
+                    raise ValueError("A source repair changed the movie clips around an image. "
+                                     "Replace the flagged source fragment and regenerate visuals.")
     brand_path = Path(branding["path"]) if brand_frames else None
     poster = Path(card["poster"]) if overlay_frames and card.get("poster") else None
     poster = poster if poster and poster.is_file() else None
-    assets = (movie.path, voice, music, brand_path, poster)
+    assets = (movie.path, voice, music, brand_path, poster, *(Path(still.path) for still in stills))
     entries = timeline_entries(clips, movie.fps)
     identities = [identity(path) if path else None for path in assets]
     key_data = (VERSION, identities, [(c.start, c.end, c.highlight, c.cuts, c.original, c.muted, c.role, [(part.start, part.end) for part in c.picture]) for c in clips],
-                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v3")
+                (mix.original, mix.voice, mix.music) if mix else None, branding, card, isolated_native, overlay_start, overlay_frames, "film-motion-v3", [vars(still) for still in stills])
     if managed_voice:
         key_data += ("managed-narration",)
     if fade_ending:
@@ -351,7 +407,11 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         listing = []
         previous_us = 0
         brand_added = 0
+        still_slots = {still.row + 1: still for still in stills}
+        still_covered = {row for still in stills for row in range(still.row + 2, still.row + still.count + 1)}
         for index, entry in enumerate(entries, 1):
+            if index in still_covered:
+                continue
             if brand_frames and entry.position == brand_start:
                 stage("Preparing branding intro…")
                 render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4")
@@ -365,7 +425,11 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             part = folder / name
             fade = fade_ending and index == len(entries) and clip.role == "Ending"
             cached = preview_chunk(cache, identities[0], clip, fade=fade)
-            if preview and cached.is_file():
+            still = still_slots.get(index)
+            if still:
+                stage(f"Animating image · {still.section}")
+                render_still(movie, still, part, preview_quality)
+            elif preview and cached.is_file():
                 shutil.copyfile(cached, part)
             else:
                 render_clip(movie, clip, part, preview_quality, fade=fade)
@@ -373,7 +437,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                     pending = folder / "chunk.mp4"
                     shutil.copyfile(part, pending)
                     pending.replace(cached)
-            end_us = round((entry.position + clip.frames + brand_added) * 1_000_000 / movie.fps)
+            end_us = round((entry.position + (still.frames if still else clip.frames) + brand_added) * 1_000_000 / movie.fps)
             listing.extend((f"file '{name}'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
             previous_us = end_us
         if brand_frames and not brand_added:

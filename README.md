@@ -48,6 +48,21 @@ The suite covers automatic generation, chronological placement, duplicate and ov
 - PySceneDetect identifies shot boundaries. OpenCV measures motion, exposure, sharpness and edge structure and computes perceptual fingerprints. Black-frame and credit filtering and near-duplicate detection are heuristic. Gradual transitions, stylized credits and heavily altered repetitions can require manual review. Short, repetitive or low-quality sources may lack enough usable material to reach 16 minutes.
 - `analysis.py` indexes source frames, shot cuts, thumbnails and candidates. `model.py` owns validation, selection and segment layout. `render.py` consumes validated edit decisions and handles audio routing. Suggested and manual highlights both use continuous source ranges.
 
+## Non-linear film essays
+
+After importing the movie, open **Smart Editor → Visual Editor**. Record the movie's reuse
+permission or documented exception and enable non-linear footage and images. Projects without
+this setting keep their existing edit. Use **Regenerate visuals** to apply the editorial order to
+a synchronized edit without reprocessing its narration or AI analysis.
+
+Use **Research online** to review Wikimedia Commons results or **Import image** for a local
+asset. Record attribution, usage status and the approval basis for every image. Describe the image
+for script matching, select a linked narration section, or enter a verified time range on the
+movie timeline before branding is added. The editor reserves opening, highlights and ending for
+native audio, then distributes distinct animated images over narrated picture. The Export page
+reports coverage. For the default 20% target, export requires 19–21% of the complete runtime.
+Review the suggested images against the commentary before exporting.
+
 ## V3 AI Director
 
 **Fast Montage** remains available offline with the same FFmpeg editor and export workflow. **AI Director…** adds a script-driven workflow with Cultural Stories + Life Lessons as the default, separate Cultural Stories, Life Lessons and Psychological Analysis modes, and Custom Script for UTF-8 TXT or pasted text. Choose English, German or Spanish before generating a draft. Inspect the draft against its source evidence, apply edits, then approve the script. The script picker seeks the montage. When changing a linked clip, use **Link clip** and enter the evidence for the new association. Editing footage or script text invalidates a rendered narration bed; make or align the voice again after approving the edit.

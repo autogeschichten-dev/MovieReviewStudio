@@ -14,6 +14,8 @@ from .media import identity, inspect, invoke
 FIELDS = {
     "title": "Film title", "original_title": "Original film title", "year": "Release year",
     "genre": "Genre", "director": "Director", "country": "Country", "rating": "IMDb rating",
+    "original_language": "Original language", "language": "Languages reported by OMDb",
+    "runtime": "Runtime", "cast": "Main cast",
 }
 CARD_DEFAULTS = {"enabled": False, "delay": 20, "duration": 10, "entrance": 1.0, "exit": 0.9,
                  "position": "Lower left", "scale": 100, "opacity": 82, "animated": True}
@@ -103,7 +105,7 @@ def movie_details(cache, key, imdb_id):
     if found.get("Response") != "True":
         raise ValueError(found.get("Error", "The selected film could not be loaded."))
     names = {"title": "Title", "year": "Year", "genre": "Genre", "director": "Director",
-             "country": "Country", "rating": "imdbRating"}
+             "country": "Country", "rating": "imdbRating", "language": "Language", "runtime": "Runtime", "cast": "Actors"}
     fields = {name: found[field] for name, field in names.items()
               if found.get(field) and found[field] != "N/A"}
     poster = lookup_poster(cache, found.get("Poster"))

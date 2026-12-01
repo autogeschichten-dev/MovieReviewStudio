@@ -18,7 +18,7 @@ from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlig
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-8"
+VERSION = "analysis-9"
 THUMBNAIL_VERSION = "analysis-6"
 
 
@@ -143,7 +143,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             boundary = start < count * .12
             tail = start >= count * .78
             likely_card = sum(sample.flat and sample.central_text for sample in samples) * 2 >= len(samples)
-            text = footage.recognize(first_frame) if (boundary or tail) and likely_card and not face_count else ""
+            text = footage.recognize(first_frame) if likely_card and not face_count else ""
             category, reason = footage.classify(samples, boundary=boundary, tail=tail,
                                                 has_faces=face_count > 0, readable_text=text)
             if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count:

@@ -662,7 +662,7 @@ def insert_groups(body, opening, ending, groups, recording, quiet, movie, analys
     return result
 
 
-def grow_picture(body, originals, needed, movie, analysis, min_gap, script):
+def grow_picture(body, originals, needed, movie, analysis, min_gap, script, *, nonlinear=False):
     """Extend only with unused cached footage that satisfies existing cut protections."""
     fps = movie.fps
     sources = [*body, *originals]
@@ -681,18 +681,24 @@ def grow_picture(body, originals, needed, movie, analysis, min_gap, script):
             left = result[index - 1] if index else originals[0] if originals and originals[0].role == "Opening" else None
             right = result[index] if index < len(result) else originals[-1] if originals and originals[-1].role == "Ending" else None
             # Keep added picture between its neighbors in source order when both are narrated.
-            if left and not left.movie_audio and left.start >= clip.start:
+            if not nonlinear and left and not left.movie_audio and left.start >= clip.start:
                 continue
-            if right and not right.movie_audio and clip.start >= right.start:
+            if not nonlinear and right and not right.movie_audio and clip.start >= right.start:
                 continue
             if ((left and adjacent_conflict(left, clip, fps, min_gap))
                     or (right and adjacent_conflict(clip, right, fps, min_gap))):
                 continue
             distance = min((abs(clip.start - neighbor.start) for neighbor in (left, right) if neighbor), default=0)
-            placements.append((distance, index))
+            if nonlinear:
+                from .editorial import region
+                repeats = sum(region(clip, analysis.frames) == region(neighbor, analysis.frames)
+                              for neighbor in (left, right) if neighbor)
+                placements.append((repeats, distance, index))
+            else:
+                placements.append((0, distance, index))
         if not placements:
             continue
-        _, index = min(placements)
+        _, _, index = min(placements)
         result.insert(index, clip)
         needed -= clip.frames
         if needed <= 0:
@@ -766,7 +772,7 @@ def part_breaks(recording, count, fps, cues, *, distributed=False):
     return sorted(slots.items())
 
 
-def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks, sections=(), *, production=False):
+def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks, sections=(), *, production=False, nonlinear=False):
     """Fit narrated blocks to file joins, then use the next valid montage clips as native audio."""
     fps = movie.fps
     opening = [clip for clip in clips if clip.movie_audio and clip.role == "Opening"]
@@ -783,8 +789,8 @@ def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress
     available = sum(clip.frames for clip in body)
     bookends = opening + ending
     if available < reserve:
-        body = grow_picture(body, bookends, reserve - available, movie, analysis, min_gap, ())
-        if sum(clip.frames for clip in body) < reserve:
+        body = grow_picture(body, bookends, reserve - available, movie, analysis, min_gap, (), nonlinear=nonlinear)
+        if not nonlinear and sum(clip.frames for clip in body) < reserve:
             body = rebuild_picture(body, bookends, opening, ending, movie, analysis, min_gap)
 
     progress("Fitting narrated picture to imported part and sentence boundaries…")
@@ -857,7 +863,7 @@ def fitted_evidence(script, result):
     )) for section in script]
 
 
-def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=(), production=False):
+def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *, script=(), cues=(), notices=None, omissions=None, restored=(), production=False, nonlinear=False):
     """Fit picture first, then insert original audio only at verified narration pauses."""
     from .narration import section_blocks
 
@@ -876,7 +882,7 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
         breaks = part_breaks(recording, len(targets) or len(active), fps, cues, distributed=production)
         if breaks:
             return fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress, script, breaks,
-                                    tuple(targets.items()), production=production)
+                                    tuple(targets.items()), production=production, nonlinear=nonlinear)
     quiet = voiced_cues(quiet_ranges(recording), cues)
     clips = [*clips, *restored]
     opening = [c for c in clips if c.movie_audio and c.role == "Opening"]
@@ -917,13 +923,13 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
     if available < total:
         progress(f"Picture budget: {float(picture_target / fps):.3f} s including original audio. "
                  f"Adding {float((total - available) / fps):.3f} s of narrated picture…")
-        body = grow_picture(body, original, total - available, movie, analysis, min_gap, script)
+        body = grow_picture(body, original, total - available, movie, analysis, min_gap, script, nonlinear=nonlinear)
         expanded = sum(clip.frames for clip in body)
         if expanded < total and not any(clip.highlight for clip in original):
             if script:
-                body = grow_picture(body, original, total - expanded, movie, analysis, min_gap, ())
+                body = grow_picture(body, original, total - expanded, movie, analysis, min_gap, (), nonlinear=nonlinear)
                 expanded = sum(clip.frames for clip in body)
-            if expanded < total:
+            if expanded < total and not nonlinear:
                 progress("Redistributing narrated picture across unused cached cuts…")
                 body = rebuild_picture(body, original, opening, ending, movie, analysis, min_gap)
                 expanded = sum(clip.frames for clip in body)

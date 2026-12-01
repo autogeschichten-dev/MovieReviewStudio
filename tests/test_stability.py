@@ -11,7 +11,7 @@ import shutil
 import cv2
 import numpy as np
 
-from movie_review_studio import adaptive, analysis, footage, narration, production, render
+from movie_review_studio import adaptive, analysis, editorial, footage, narration, production, render
 from movie_review_studio.media import ffmpeg, frame_clock, inspect
 from movie_review_studio.model import fragment_issues
 from movie_review_studio.normalize import prepare_movie
@@ -147,15 +147,35 @@ class FullProductionExport(TestCase):
             bed = narration.materialize(recording, schedule, samples, root)
             branding = dict(path=str(brand), enabled=True, audio=True, duration=production.media_duration(brand))
             card = dict(production.CARD_DEFAULTS, enabled=True, title="Production Timing", director="Test")
+            visual = None
+            if os.getenv("MRS_LONG_EDITORIAL") == "1":
+                ordered = editorial.reorder(clips, fps, frames, 5)
+                self.assertCountEqual(ordered, clips)
+                self.assertTrue(any(a.start > b.start for a, b in zip(ordered, ordered[1:])))
+                clips = ordered
+                assets = []
+                for image in range(46):
+                    path = root / f"chart-{image}.png"
+                    chart = np.repeat(np.repeat(random.integers(65, 220, (9, 16, 3), dtype=np.uint8), 60, axis=0), 60, axis=1)
+                    self.assertTrue(cv2.imwrite(str(path), chart))
+                    assets.append(dict(path=str(path), signature=editorial.image_signature(path),
+                                       status="authorized", description="A synthetic test color chart",
+                                       section="Manual narration match", start=0, end=1030))
+                visual = dict(enabled=True, coverage=20, movie_rights="authorized", assets=assets)
             diagnostics = {}
             destination = root / "long.mp4"
             try:
                 with patch.object(render, "dimensions", return_value=(192, 108)):
                     render.render(movie, scan, clips, bed, music, root, lambda _: None, destination=destination,
                                   fitted_duration=True, managed_voice=True, mix=render.Mix(),
-                                  branding=branding, card=card, isolated_native=True, diagnostics=diagnostics)
+                                  branding=branding, card=card, isolated_native=True, diagnostics=diagnostics,
+                                  visual=visual)
             finally:
                 print("PRODUCTION EXPORT", len(clips), json.dumps(diagnostics, sort_keys=True), flush=True)
+            if visual:
+                self.assertAlmostEqual(diagnostics["image_coverage"]["image_coverage"], 20, delta=1)
+                self.assertGreater(len(diagnostics["image_segments"]), 36)
+                self.assertFalse(any(item["kind"] == "unwanted" for item in diagnostics["decoded_black_intervals"]))
             self.assertAlmostEqual(diagnostics["actual_video_end_seconds"], 1028, delta=12)
             self.assertEqual(diagnostics["expected_video_frames"], diagnostics["actual_video_frames"])
             self.assertLess(abs(diagnostics["video_audio_delta_seconds"]), 1 / RATE)

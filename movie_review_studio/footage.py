@@ -16,6 +16,7 @@ class Evidence:
     central_text: bool
     flat: bool
     card_graphic: bool = False
+    test_bars: bool = False
 
 
 def observe(frame):
@@ -41,7 +42,15 @@ def observe(frame):
     # Logos can contain one large glyph rather than a line of normal-sized text.
     graphic = (background < 24 and flat and .006 < total / gray.size < .20
                and center >= total * .97 and np.mean(gray < 32) > .83)
-    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic))
+    # A test pattern has sustained flat color across nearly the full upper field,
+    # with several sharp, vertically aligned color changes across the width.
+    active = frame[height // 7:height * 3 // 5:max(1, height // 18), width // 14:-width // 14].astype(np.int16)
+    row = np.median(active, axis=0)
+    transitions = np.max(np.abs(np.diff(row, axis=0)), axis=1) > 50
+    bars = (5 <= int(np.count_nonzero(transitions)) <= 14
+            and np.median(np.max(np.abs(active - row), axis=2)) < 7
+            and np.mean(np.ptp(row, axis=1) > 100) > .45)
+    return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic), bool(bars))
 
 
 def classify(samples, *, boundary, tail, has_faces, readable_text=""):
@@ -49,6 +58,8 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
         return "UNCERTAIN", "No usable frame samples were decoded"
     if sum(frame.black for frame in samples) * 2 >= len(samples):
         return "BLACK_FRAME", "Most samples contain no picture detail"
+    if sum(frame.test_bars for frame in samples) * 5 >= len(samples) * 4:
+        return "TEST_PATTERN", "Sustained technical color bars"
     card = [frame for frame in samples if frame.central_text and frame.flat]
     if len(card) * 5 < len(samples) * 3:
         if (boundary or tail) and not has_faces and sum(f.card_graphic for f in samples) * 5 >= len(samples) * 4:

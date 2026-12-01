@@ -63,7 +63,7 @@ class TrackLabels(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor('#202b3a'))
         painter.setPen(QColor('#dbe5f3'))
-        for text, y in (('VIDEO', 53), ('ORIGINAL', 101), ('NARRATION', 124), ('MUSIC', 159), ('BRANDING', 188), ('FILM INFO', 214)):
+        for text, y in (('PICTURE', 53), ('ORIGINAL', 101), ('NARRATION', 124), ('MUSIC', 159), ('BRANDING', 188), ('FILM INFO', 214)):
             painter.drawText(10, y, text)
         if self.studio.voice is None:
             painter.setPen(QColor('#a9b8cd'))
@@ -226,6 +226,15 @@ class Timeline(QWidget):
             if row in (self.selection, self.studio.active_row, self.drop_row):
                 painter.setPen(QPen(QColor('#ffdc80' if row == self.studio.active_row else '#ffffff'), 2))
                 painter.drawRect(box.adjusted(1, 1, -1, -1))
+
+        for still in self.studio.image_slots:
+            left, right = self.x_at(still.position), self.x_at(still.position + still.frames)
+            if right < rect.left() or left > rect.right():
+                continue
+            box = QRectF(left, 28, max(1, right - left - 1), 51)
+            painter.fillRect(box, QColor("#387c85"))
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(box.adjusted(4, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, "IMAGE")
 
     def paint_waveforms(self, painter, rect, regions, peaks, y, color):
         fps = float(self.studio.movie.fps)

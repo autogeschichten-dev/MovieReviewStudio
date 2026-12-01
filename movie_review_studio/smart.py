@@ -159,8 +159,8 @@ def suggest_highlights(movie, analysis, evidence, cache, progress):
 
 
 def assemble(candidates, highlights, fps, source_frames, target_seconds, evidence, progress, *,
-             min_gap=DEFAULT_SOURCE_GAP, adaptive=False):
-    """Distribute selected footage over the source and keep its source order."""
+             min_gap=DEFAULT_SOURCE_GAP, adaptive=False, nonlinear=False):
+    """Distribute selected footage over the source, optionally editing across regions."""
     goal = math.ceil(target_seconds * fps)
     minimum = goal if adaptive else math.ceil(FIXED_GENERATION_MIN_SECONDS * fps)
     ceiling = goal + math.ceil(5 * fps) if adaptive else int(FIXED_MAX_SECONDS * fps)
@@ -194,7 +194,25 @@ def assemble(candidates, highlights, fps, source_frames, target_seconds, evidenc
                 sample = center(clip)
                 if prefer_distinct and sample and any(similar(sample, used) for used in seen.get(sample.phash, ())):
                     continue
-                slot = bisect_left(starts, clip.start)
+                if nonlinear:
+                    from .editorial import region
+                    if any(overlaps(clip, item) or clip.shot is not None and item.shot == clip.shot for item in selected):
+                        continue
+                    available = []
+                    for slot in range(len(selected) + 1):
+                        left = selected[slot - 1] if slot else opening[-1] if opening else None
+                        right = selected[slot] if slot < len(selected) else ending[0] if ending else None
+                        neighbors = [item for item in (left, right) if item]
+                        if ((left and adjacent_conflict(left, clip, fps, min_gap))
+                                or (right and adjacent_conflict(clip, right, fps, min_gap))):
+                            continue
+                        repeats = sum(region(item, source_frames) == region(clip, source_frames) for item in neighbors)
+                        available.append((repeats, -slot, slot))
+                    if not available:
+                        continue
+                    _, _, slot = min(available)
+                else:
+                    slot = bisect_left(starts, clip.start)
                 left = selected[slot - 1] if slot else opening[-1] if opening else None
                 right = selected[slot] if slot < len(selected) else ending[0] if ending else None
                 if ((left and (overlaps(left, clip) or adjacent_conflict(left, clip, fps, min_gap))) or
@@ -210,7 +228,7 @@ def assemble(candidates, highlights, fps, source_frames, target_seconds, evidenc
                 break
             if frames >= target:
                 break
-        progress(f'Selecting chronological footage · {frames / float(fps):.0f} / {target_seconds} seconds')
+        progress(f'Selecting movie footage · {frames / float(fps):.0f} / {target_seconds} seconds')
         if not changed:
             if not prefer_distinct:
                 break
