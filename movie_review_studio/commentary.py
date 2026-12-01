@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from .analysis import atomic_json
-from .media import Cancelled, identity
+from .media import Cancelled, ffmpeg, identity
 
 TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 SENTENCE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
@@ -55,7 +55,7 @@ def recognize(audio, cache, progress):
     import json
     try:
         from faster_whisper import WhisperModel
-        from faster_whisper.audio import decode_audio
+        import numpy as np
     except (ImportError, OSError) as error:
         raise RuntimeError(f"CPU transcription dependencies could not load: {error}") from error
 
@@ -74,7 +74,11 @@ def recognize(audio, cache, progress):
     except Exception as error:
         raise RuntimeError(f"Could not load or download the faster-whisper base.en model: {error}") from error
     try:
-        signal = decode_audio(str(audio), sampling_rate=16000)
+        pcm = ffmpeg("-i", str(audio), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+                     "-f", "s16le", "pipe:1", binary=True)
+        signal = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+    except Cancelled:
+        raise
     except Exception as error:
         raise RuntimeError(f"Could not decode narration audio {audio.name}: {error}") from error
     try:
