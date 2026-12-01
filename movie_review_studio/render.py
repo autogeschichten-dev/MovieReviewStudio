@@ -54,8 +54,14 @@ def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, f
 
 
 def render_still(movie, still, destination, preview):
+    from PySide6.QtGui import QImage, QImageReader
     from .editorial import subject_anchor
 
+    reader = QImageReader(still.path)
+    reader.setAutoTransform(True)
+    picture = reader.read().convertToFormat(QImage.Format.Format_RGBA8888)
+    if picture.isNull():
+        raise ValueError(f"Cannot decode image {Path(still.path).name}: {reader.errorString()}")
     width, height = dimensions(movie, preview)
     anchor_x, anchor_y = subject_anchor(still.path)
     # Oversample the canvas so that subpixel movement survives zoompan's integer crop.
@@ -72,10 +78,20 @@ def render_still(movie, still, destination, preview):
         f"zoompan=z='{zoom}':x='(iw-iw/zoom)*({x})':y='(ih-ih/zoom)*({y})':"
         f"d={still.frames}:s={width}x{height}:fps={movie.fps},format=yuv420p"
     )
-    ffmpeg("-filter_threads", "2", "-i", still.path, "-map", "0:v:0", "-an", "-vf", filters,
-           "-frames:v", str(still.frames), "-c:v", "libx264", "-threads", "3",
-           "-preset", "ultrafast" if preview else "fast", "-crf", "25" if preview else "17",
-           "-bf", "0", "-video_track_timescale", str(movie.fps.numerator), str(destination))
+    # The bundled media build has no PNG decoder. Feed the Qt-decoded frame
+    # on the same raw RGBA input path already used by the film graphic.
+    rgba = destination.with_suffix(".rgba")
+    try:
+        with rgba.open("wb") as stream:
+            stream.write(picture.constBits())
+        ffmpeg("-f", "rawvideo", "-pixel_format", "rgba",
+               "-video_size", f"{picture.width()}x{picture.height()}", "-framerate", str(movie.fps),
+               "-i", str(rgba), "-map", "0:v:0", "-an", "-vf", filters, "-frames:v", str(still.frames),
+               "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
+               "-crf", "25" if preview else "17", "-bf", "0",
+               "-video_track_timescale", str(movie.fps.numerator), str(destination))
+    finally:
+        rgba.unlink(missing_ok=True)
     count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                     "stream=nb_frames", "-of", "csv=p=0", str(destination)]).strip()
     if count != str(still.frames):

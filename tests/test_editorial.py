@@ -69,13 +69,12 @@ class EditorialTests(TestCase):
 @skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class EditorialExportTests(TestCase):
     def test_technical_color_bars_are_rejected(self):
-        with TemporaryDirectory() as temporary:
-            path = Path(temporary) / "bars.png"
-            ffmpeg("-f", "lavfi", "-i", "smptebars=size=320x180", "-frames:v", "1",
-                   "-threads", "1", str(path))
-            frame = footage.observe(cv2.imread(str(path)))
-            reason, _ = footage.classify([frame] * 5, boundary=False, tail=False, has_faces=False)
-            self.assertEqual(reason, "TEST_PATTERN")
+        raw = ffmpeg("-f", "lavfi", "-i", "smptebars=size=320x180", "-frames:v", "1",
+                     "-pix_fmt", "bgr24", "-c:v", "rawvideo", "-f", "rawvideo", "-threads", "1",
+                     "pipe:1", binary=True)
+        frame = footage.observe(np.frombuffer(raw, np.uint8).reshape(180, 320, 3))
+        reason, _ = footage.classify([frame] * 5, boundary=False, tail=False, has_faces=False)
+        self.assertEqual(reason, "TEST_PATTERN")
 
     def test_decoded_picture_includes_animated_images_and_preserves_audio(self):
         from PySide6.QtWidgets import QApplication
