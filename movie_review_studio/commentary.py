@@ -22,9 +22,14 @@ def read_document(path):
                 raise ValueError("The Word commentary is too large.")
             root = ElementTree.fromstring(archive.read(info))
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        return "\n".join("".join(t.text or "" for t in p.findall(".//w:t", ns))
-                         for p in root.findall(".//w:p", ns))
-    return path.read_text(encoding="utf-8-sig")
+        prefix = "{" + ns["w"] + "}"
+        values = {prefix + name: value for name, value in (("br", "\n"), ("cr", "\n"), ("tab", "\t"))}
+        return "\n".join("".join((node.text or "") if node.tag == prefix + "t" else values.get(node.tag, "")
+                                 for node in paragraph.iter()) for paragraph in root.findall(".//w:p", ns))
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    return data.decode("utf-8-sig")
 
 
 def words(text):

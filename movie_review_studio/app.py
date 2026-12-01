@@ -1888,10 +1888,11 @@ class Studio(QMainWindow):
         self.background("Preparing movie source…", load, self.apply_movie)
 
     def apply_movie(self, result):
-        if self.movie is not None and result[1] != self.source_key:
-            self.film_card = production.CARD_DEFAULTS.copy()
+        if result[1] != self.source_key:
+            if self.movie is not None:
+                self.film_card = production.CARD_DEFAULTS.copy()
+            self.visual = {}
         self.movie, self.source_key = result
-        self.visual = {}
         self.movie_range = None
         self.cinema_settings.pop("production_timeline", None)
         self.project_path = None
@@ -3452,7 +3453,9 @@ class Studio(QMainWindow):
             self.project_path = Path(path)
             self.visual = payload.get("visual", {})
             if "assets" in self.visual:
-                self.visual["assets"] = [editorial.normalize_rights(asset) for asset in self.visual["assets"]]
+                from .image_providers import recover_downloaded_asset
+                self.visual["assets"] = [recover_downloaded_asset(self.cache, asset, self.project_path.parent)
+                                         for asset in self.visual["assets"]]
             self.movie_range = payload.get("movie_range")
             self.branding = payload.get("branding", {})
             self.film_card = dict(production.CARD_DEFAULTS, **payload.get("film_card", {}))

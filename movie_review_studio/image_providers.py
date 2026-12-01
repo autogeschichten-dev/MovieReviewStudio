@@ -239,6 +239,33 @@ def official(film, page, image, description):
                 category="publicity", status="unknown", license="Review the rights holder’s terms")
 
 
+def recover_downloaded_asset(cache, asset, project_directory=None):
+    """Relink a saved record to a provable local copy without changing documented rights."""
+    recovered = editorial.normalize_rights(asset)
+    original = Path(asset["path"]) if asset.get("path") else None
+    if original and original.is_absolute() and original.is_file():
+        return recovered
+    candidates = []
+    if original and not original.is_absolute() and project_directory:
+        candidates.append((project_directory / original, False))
+    if asset.get("download"):
+        name = sha256(asset["download"].encode()).hexdigest()
+        candidates.append((cache / f"research-asset-{name}.png", True))
+    if original and original.name.startswith(("research-asset-", "editorial-")):
+        candidates.append((cache / original.name, False))
+    expected = asset.get("signature")
+    for path, provider_copy in candidates:
+        if not path.is_file() or expected is None and not provider_copy:
+            continue
+        try:
+            signature = editorial.image_signature(path)
+        except (OSError, ValueError):
+            continue
+        if expected is None or signature == expected:
+            return dict(recovered, path=str(path.resolve()), signature=signature)
+    return recovered
+
+
 def image_path(cache, row, *, thumbnail=False, progress=None):
     from PySide6.QtCore import QSize, Qt
     from PySide6.QtGui import QImage

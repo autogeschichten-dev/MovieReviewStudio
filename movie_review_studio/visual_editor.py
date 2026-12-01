@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QLineEdit, QPlainTextEdit, QListView, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout,
                                QAbstractItemView)
 
-from . import editorial, image_providers, image_research, narration, commentary
+from . import editorial, image_providers, image_research, commentary
 from . import credentials
 from .media import identity
 
@@ -34,6 +34,12 @@ def open_visual_editor(studio, *, research_now=False):
     assets = [editorial.normalize_rights(row) for row in config.get("assets", [])]
     film = studio.film_card.copy()
     image_narration = config.get("image_narration", {}).copy()
+    recording_key = str(getattr(studio.voice_recording, "path", ""))
+    if image_narration.get("recording") != recording_key:
+        image_narration = {}
+    current_cues = studio.image_cues()
+    if current_cues and "cues" not in image_narration:
+        image_narration = dict(recording=recording_key, cues=current_cues)
     commentary_input = config.get("commentary_input", {}).copy()
     identity_label = QLabel(" · ".join(film[key] for key in ("title", "original_title", "year", "imdb_id", "tmdb_id")
                                        if film.get(key)) or "Confirm the film in Film Information Manager.")
@@ -77,21 +83,31 @@ def open_visual_editor(studio, *, research_now=False):
     def refresh():
         listing.clear()
         signatures = set()
+        approved = missing = mismatched = 0
         for asset in assets:
-            if (editorial.approved_image(asset)
-                    and image_research.asset_eligible(asset, film) and Path(asset.get("path", "")).is_file()):
-                signatures.add(asset.get("signature", asset["path"]))
-        count = len(signatures)
-        available.setText(f"{count} approved images · approximately {count * 5}–{count * 8} s before narration matching.")
-        for asset in assets:
-            item = f"{asset['description']} · {asset['status']} · {asset.get('license') or 'License not recorded'}"
-            if not image_research.asset_eligible(asset, film):
+            documented = editorial.approved_image(asset)
+            eligible = image_research.asset_eligible(asset, film)
+            local = bool(asset.get("path") and Path(asset["path"]).is_file())
+            if documented:
+                approved += 1
+                missing += not local
+                mismatched += not eligible
+                if local and eligible:
+                    signatures.add(asset.get("signature") or asset["path"])
+            item = (f"{asset.get('description') or 'Saved image'} · {asset.get('status', 'unknown')} · "
+                    f"{asset.get('license') or 'License not recorded'}")
+            if not eligible:
                 item += " · Different film identity"
+            if not local:
+                item += " · Local copy missing"
             row = QListWidgetItem(item)
             if asset.get("path"):
                 row.setIcon(QIcon(asset["path"]))
             row.setToolTip(asset.get("url", ""))
             listing.addItem(row)
+        available.setText(f"{approved} approved records · {len(signatures)} distinct eligible local images"
+                          f" · {missing} missing files · {mismatched} film identity mismatches")
+
 
     def edit(index, candidate):
         asset = QDialog(dialog)
@@ -185,10 +201,22 @@ def open_visual_editor(studio, *, research_now=False):
         narration_status.setText(
             f"{' · '.join(sources) or 'No commentary document'} · {duration:.1f} s narration\n"
             f"{len(cues)} timed entries · {covered:.1f} s covered · {len(pending)} sentences need timing")
-        timing_preview.setPlainText("\n".join(
-            f"{row['start']:.3f} | {row['end']:.3f} | {row['text']}" for row in cues)
-            + ("\n" if cues and pending else "")
-            + "\n".join(f" |  | {sentence}" for sentence in pending))
+        if not cues and not pending:
+            timing_preview.setReadOnly(True)
+            timing_preview.setPlainText("\n\n".join(commentary_input.get("text", ())))
+        else:
+            timing_preview.setReadOnly(False)
+            timing_preview.setPlainText("\n".join(
+                f"{row['start']:.3f} | {row['end']:.3f} | {row['text']}" for row in cues)
+                + ("\n" if cues and pending else "")
+                + "\n".join(f" |  | {sentence}" for sentence in pending))
+
+    def reset_timing():
+        image_narration.clear()
+        # An explicit empty cue set invalidates the prior recording transcript.
+        if recording_key:
+            image_narration.update(recording=recording_key, cues=[])
+        refresh_narration()
 
     def import_commentary():
         paths, _ = QFileDialog.getOpenFileNames(dialog, "Import commentary in narration part order", "",
@@ -228,15 +256,13 @@ def open_visual_editor(studio, *, research_now=False):
         if not all(item.strip() for item in text):
             raise ValueError("One of the commentary documents is empty.")
         commentary_input.update(names=[path.name for path in sources], text=text, timed=all(timed))
-        image_narration.clear()
-        refresh_narration()
+        reset_timing()
 
     def paste_commentary():
         text, accepted = QInputDialog.getMultiLineText(dialog, "Paste Commentary Text", "Complete commentary")
         if accepted and text.strip():
             commentary_input.update(names=["Pasted commentary"], text=[text], timed=False)
-            image_narration.clear()
-            refresh_narration()
+            reset_timing()
 
     def load_narration():
         if not studio.voice_recording or not studio.voice_sync_valid():
@@ -244,26 +270,36 @@ def open_visual_editor(studio, *, research_now=False):
         recording = studio.voice_recording
         parts = tuple(part for part in studio.voice_parts if part)
         generate_timing.setEnabled(False)
+        import_button.setEnabled(False)
+        paste_button.setEnabled(False)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        documents = tuple(commentary_input.get("text", ()))
+        timed_input = commentary_input.get("timed")
+        captions = studio.voice_captions
+
+        def enable_controls():
+            for control in (generate_timing, import_button, paste_button,
+                            buttons.button(QDialogButtonBox.StandardButton.Ok)):
+                control.setEnabled(True)
 
         def ready(result):
             cues, unmatched = result
             image_narration.update(recording=str(recording.path), cues=cues, unmatched=unmatched)
             if cues:
                 enabled.setChecked(True)
-            generate_timing.setEnabled(True)
+            enable_controls()
             refresh_narration()
             activity.setText("Timing ready. Click OK to apply and automatically place matching approved images."
                              if cues else "No sentences could be aligned. Enter verified times in the preview.")
 
         def failed(error):
-            generate_timing.setEnabled(True)
+            enable_controls()
             activity.setText(str(error))
 
         def work(progress):
-            text = commentary_input.get("text", ())
-            return commentary.timing(recording, parts, () if commentary_input.get("timed") else text,
-                                     commentary.caption_parts(text, recording) if commentary_input.get("timed") else (),
-                                     studio.voice_captions, studio.cache, progress)
+            return commentary.timing(recording, parts, () if timed_input else documents,
+                                     commentary.caption_parts(documents, recording) if timed_input else (),
+                                     captions, studio.cache, progress)
 
         studio.background("Generating local narration timing…", work, ready, on_error=failed)
 
@@ -272,8 +308,10 @@ def open_visual_editor(studio, *, research_now=False):
     narration_status.setWordWrap(True)
     form.addRow(narration_status)
     narration_row = QHBoxLayout()
-    narration_row.addWidget(studio.button("Import Commentary TXT / DOCX", import_commentary))
-    narration_row.addWidget(studio.button("Paste Commentary Text", paste_commentary))
+    import_button = studio.button("Import Commentary TXT / DOCX", import_commentary)
+    paste_button = studio.button("Paste Commentary Text", paste_commentary)
+    narration_row.addWidget(import_button)
+    narration_row.addWidget(paste_button)
     generate_timing = studio.button("Generate Narration Timing", load_narration)
     narration_row.addWidget(generate_timing)
     form.addRow(narration_row)
@@ -282,8 +320,6 @@ def open_visual_editor(studio, *, research_now=False):
     timing_preview.setPlaceholderText("Start seconds | End seconds | Commentary. Leave both times blank for untimed text.")
     timing_preview.setToolTip(timing_preview.placeholderText())
     form.addRow(timing_preview)
-    if not image_narration.get("cues") and studio.image_cues():
-        image_narration.update(recording=str(studio.voice_recording.path), cues=studio.image_cues())
     refresh_narration()
 
     activity = QLabel()
@@ -441,7 +477,8 @@ def open_visual_editor(studio, *, research_now=False):
             studio.background("Downloading approved images…", download_batch, completed)
 
     def research(missing_only=False):
-        spoken = image_narration.get("cues") or cues
+        spoken = image_narration.get("cues") or tuple(
+            {"text": document} for document in commentary_input.get("text", ()))
         image_research.queries(film, spoken)
         key, token = credentials.tmdb()
         studio.background("Researching images online…", lambda progress: image_providers.discovery(
@@ -496,8 +533,8 @@ def open_visual_editor(studio, *, research_now=False):
         if status.currentText() in editorial.APPROVED and not note.text().strip():
             raise ValueError(f"Document the approval basis for the {name}.")
     if timing_preview.document().isModified():
-        cues, unmatched = commentary.read_preview(timing_preview.toPlainText(), studio.voice_recording)
-        image_narration.update(recording=str(studio.voice_recording.path), cues=cues, unmatched=unmatched)
+        edited, unmatched = commentary.read_preview(timing_preview.toPlainText(), studio.voice_recording)
+        image_narration.update(recording=str(studio.voice_recording.path), cues=edited, unmatched=unmatched)
     if image_narration.get("cues"):
         commentary.write_captions(studio.cache, image_narration["cues"])
     studio.record_edit()
