@@ -60,7 +60,7 @@ asset. Record attribution, usage status and the approval basis for every image. 
 for script matching, select a linked narration section, or enter a verified time range on the
 movie timeline before branding is added. The editor reserves opening, highlights and ending for
 native audio, then distributes distinct animated images over narrated picture. The Export page
-reports coverage. For the default 20% target, export requires 19–21% of the complete runtime.
+reports coverage. The default 20% target is optional. Unfilled image slots retain the original montage footage.
 Review the suggested images against the commentary before exporting.
 
 ### Research from saved film metadata

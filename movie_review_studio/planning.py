@@ -162,7 +162,7 @@ class TextPlanner:
         self.provider = provider
         self.report = report
         self.context = 4096
-        self.local = getattr(provider, "url", "") == local_ai.OLLAMA + "/v1/chat/completions"
+        self.local = getattr(provider, "url", "") == local_ai.endpoint() + "/v1/chat/completions"
         self.model_version = getattr(provider, "model", "fixture")
         if self.local:
             details = local_ai.request("/api/show", {"model": provider.model})

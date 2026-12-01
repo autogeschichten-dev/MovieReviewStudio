@@ -195,7 +195,7 @@ def diagnostic(destination, video=None):
                 from .planning import TextPlanner, schema_text
                 with tempfile.TemporaryDirectory(prefix="mrs-summary-test-") as temp:
                     trace = Path(temp) / "summary.jsonl"
-                    provider = VisionProvider(local_ai.OLLAMA + "/v1/chat/completions", text_model, False)
+                    provider = VisionProvider(local_ai.endpoint() + "/v1/chat/completions", text_model, False)
                     planner = TextPlanner(provider, trace)
                     try:
                         for attempt in range(2):

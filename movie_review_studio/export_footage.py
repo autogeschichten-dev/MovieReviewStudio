@@ -17,7 +17,7 @@ def face_detector():
     return cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
 
-def inspect_fragment(movie, clip, source_frames):
+def inspect_fragment(movie, clip, source_frames, measurements=None):
     size = (320, 180)
     try:
         raw = ffmpeg("-xerror", *video_seek(movie, clip.start), "-map", "0:v:0", "-an", "-sn",
@@ -30,12 +30,17 @@ def inspect_fragment(movie, clip, source_frames):
     if len(raw) != expected:
         return "INCOMPLETE_SOURCE"
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0], 3)
-    pixels = np.stack([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames])
+    step = max(1, round(movie.fps / 5))
+    left, top, right, bottom = footage.active_picture(frames[::step])
+    active = frames[:, top:bottom, left:right]
+    pixels = np.stack([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in active])
+    if measurements is not None:
+        measurements.update(active_picture=[left, top, right, bottom],
+                            sampled_frames=len(active[::step]), mean_luma=float(pixels[::step].mean()))
     for gray in pixels:
         if np.mean(gray <= 14) >= .995 and np.std(gray) < 8:
             return "BLACK_FRAME"
-    step = max(1, round(movie.fps / 5))
-    evidence = [footage.observe(frame) for frame in frames[::step]]
+    evidence = [footage.observe(cv2.resize(frame, size)) for frame in active[::step]]
     face = False
     if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
         detector = face_detector()
@@ -43,7 +48,7 @@ def inspect_fragment(movie, clip, source_frames):
             pixels[index], 1.18, 4, minSize=(25, 25))) for index in {0, clip.frames // 2})
     category, _ = footage.classify(evidence, boundary=clip.start < source_frames * .12,
                                    tail=clip.start >= source_frames * .78, has_faces=face,
-                                   readable_text=footage.recognize(frames[clip.frames // 2])
+                                   readable_text=footage.recognize(active[clip.frames // 2])
                                    if not face and any(item.flat and item.central_text for item in evidence) else "")
     return None if category == "CLEAN_MOVIE_SCENE" else category
 
@@ -122,3 +127,72 @@ def verify_black(path, clock, fade_ending, diagnostics):
         first = unwanted[0]
         raise ValueError(f"Decoded export contains {len(unwanted)} unexpected black interval(s). "
                          f"The first starts at {float(first['start_frame']/clock.fps):.3f} seconds.")
+
+
+def recover_opening(movie, analysis, clips, min_gap, progress, *, nonlinear=False, record=lambda **_: None):
+    """Reserve three checked opening clips from the existing shot index."""
+    from .model import adjacent_conflict
+
+    if len(clips) < 4:
+        return clips
+    movie = replace(movie, offset=analysis.offset)
+    original, body = list(clips[:3]), list(clips[3:])
+    limit = int(5 * movie.fps)
+    checked = {}
+
+    def check(clip):
+        key = clip.start, clip.end
+        if key not in checked:
+            rejection = next((row["classification"] for row in getattr(analysis, "rejected", ())
+                              if row["start"] < clip.end and clip.start < row["end"]), None)
+            measurements = {}
+            checked[key] = rejection or inspect_fragment(movie, clip, analysis.frames, measurements)
+            record(stage="opening source check", source_frames=key, source_seconds=[float(v / movie.fps) for v in key],
+                   reason=checked[key] or "clean", **measurements)
+        return not checked[key]
+
+    valid = [check(clip) for clip in original]
+    if all(valid) and sum(c.frames for c in original) >= 3 * limit - 2:
+        return clips
+    if any(clip.locked for clip in original):
+        if all(valid):
+            return clips
+        raise ValueError("The opening contains protected footage that failed source validation. Unlock or replace it.")
+    progress("Recovering opening picture from cached source cuts…")
+    chronological = not nonlinear
+    pool = sorted((clip for clip in analysis.candidates
+                   if 0 < clip.frames <= limit and not (clip.locked or clip.production_card or clip.gap)
+                   and not any(overlaps(clip, reserved) for reserved in body)),
+                  key=lambda clip: (-clip.frames, clip.start))
+    unique = {(clip.start, clip.end): clip for clip in [*original, *pool]}
+    candidates = sorted(unique.values(), key=lambda c: (-c.frames, c.start))
+    routes = [()]
+    for slot in range(3):
+        choices = []
+        for route in routes:
+            for clip in candidates[:160]:
+                if clip in route or any(overlaps(clip, old) or clip.shot is not None and clip.shot == old.shot for old in route):
+                    continue
+                if route and (adjacent_conflict(route[-1], clip, movie.fps, min_gap)
+                              or chronological and route[-1].start >= clip.start):
+                    continue
+                if slot == 2 and adjacent_conflict(clip, body[0], movie.fps, min_gap):
+                    continue
+                choices.append((*route, clip))
+        choices.sort(key=lambda route: (-sum(c.frames for c in route), tuple(c.start for c in route)))
+        if slot < 2:
+            routes = choices[:64]
+        else:
+            for route in choices[:160]:
+                if sum(c.frames for c in route) < 9.5 * movie.fps:
+                    break
+                if all(check(clip) for clip in route):
+                    updated = [*route, *body]
+                    validate(updated, movie.fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
+                    record(stage="opening reserved", source_frames=[(c.start, c.end) for c in route],
+                           seconds=float(sum(c.frames for c in route) / movie.fps))
+                    return updated
+    if all(valid) and sum(c.frames for c in original) >= 9.5 * movie.fps:
+        return clips
+    raise ValueError(f"Could not reserve three clean opening fragments. Screened {len(checked)} source ranges "
+                     f"from {len(candidates)} compatible cached cuts within the recovery budget.")

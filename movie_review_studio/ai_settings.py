@@ -1,7 +1,7 @@
 """Local Ollama model selection and connection checks."""
 from PySide6.QtCore import QSettings, QThreadPool, QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+    QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
 )
 
 from . import ai_diagnostic, local_ai
@@ -26,7 +26,13 @@ class AISettingsDialog(QDialog):
         self.resize(640, 435)
         layout = QFormLayout(self)
         self.connection = QLabel("Detecting the local Ollama service…")
-        layout.addRow("Ollama", self.connection)
+        layout.addRow("Ollama server", self.connection)
+        self.address = QLineEdit(local_ai.endpoint())
+        layout.addRow("Server address", self.address)
+        self.vision_status, self.text_status, self.speech_status = QLabel(), QLabel(), QLabel()
+        layout.addRow("Moondream availability", self.vision_status)
+        layout.addRow("Qwen availability", self.text_status)
+        layout.addRow("Speech transcription", self.speech_status)
         self.hardware = QLabel("Detecting hardware…")
         self.hardware.setWordWrap(True)
         layout.addRow("Hardware", self.hardware)
@@ -39,7 +45,16 @@ class AISettingsDialog(QDialog):
         layout.addRow("Text model", self.text)
         self.vision.currentTextChanged.connect(lambda name: self.store("vision", name))
         self.text.currentTextChanged.connect(lambda name: self.store("text", name))
-        self.buttons = []
+        self.reconnect = QPushButton("Reconnect")
+        self.start = QPushButton("Start Ollama")
+        self.start.setEnabled(False)
+        self.start.clicked.connect(self.start_ollama)
+        self.reconnect.clicked.connect(self.reconnect_ollama)
+        services = QHBoxLayout()
+        services.addWidget(self.reconnect)
+        services.addWidget(self.start)
+        layout.addRow(services)
+        self.buttons = [self.reconnect, self.start]
         row = QHBoxLayout()
         for title, kind in (("Test Vision AI", "vision"), ("Test Text AI", "text"),
                             ("Test All Connections", "all")):
@@ -55,6 +70,11 @@ class AISettingsDialog(QDialog):
         done = QPushButton("Done")
         done.clicked.connect(self.accept)
         layout.addRow(done)
+        self.timer = QTimer(self)
+        self.timer.setInterval(12000)
+        self.timer.timeout.connect(self.detect)
+        self.timer.start()
+        self.hardware.setText(ai_diagnostic.hardware_summary())
         QTimer.singleShot(0, self.detect)
 
     @staticmethod
@@ -89,31 +109,48 @@ class AISettingsDialog(QDialog):
         self.job.signals.error.connect(lambda error: complete(error, failed or self.results.setPlainText))
         QThreadPool.globalInstance().start(self.job)
 
+    def reconnect_ollama(self):
+        try:
+            self.store("ollama_endpoint", local_ai.validate_endpoint(self.address.text()))
+        except ValueError as error:
+            self.results.setPlainText(str(error))
+            return
+        self.detect()
+
+    def start_ollama(self):
+        self.execute(lambda _: local_ai.start_server(), lambda _: self.detect(), self.results.setPlainText)
+
     def detect(self):
+        vision, text = self.vision.currentText(), self.text.currentText()
+
         def work(_progress):
             try:
-                status = local_ai.discover()
-            except RuntimeError:
-                status = None
-            return status, ai_diagnostic.hardware_summary()
+                return local_ai.discover(), "", False
+            except RuntimeError as error:
+                return None, str(error), isinstance(error, local_ai.OllamaRefused)
 
         def done(result):
-            status, hardware = result
-            self.hardware.setText(hardware)
-            if status is None:
-                self.connection.setText("Unavailable · start Ollama on 127.0.0.1:11434")
+            status, error, refused = result
+            installed_exe = bool(local_ai.executable())
+            self.start.setEnabled(refused and installed_exe)
+            self.speech_status.setText("Local faster-whisper configured" if local_ai.whisper_python()
+                                       else "Timed SRT/VTT available · optional local speech engine not configured")
+            installed = status[1] if status else {}
+            self.vision_status.setText("Available" if vision in installed else "Model missing" if status else "Server unavailable")
+            self.text_status.setText("Available" if text in installed else "Model missing" if status else "Server unavailable")
+            if not status:
+                self.connection.setText(error + ("" if installed_exe else " · Install at ollama.com/download"))
                 return
-            version, installed = status
-            self.connection.setText(f"Connected · Ollama {version} · {len(installed)} installed models")
-            old = self.vision.currentText(), self.text.currentText()
-            for combo, key, saved, names in zip((self.vision, self.text), ("vision", "text"), old,
-                                                model_choices(installed, *old)):
+            self.connection.setText(f"Connected · Ollama {status[0]} · {len(installed)} installed models")
+            for combo, key, saved, choices in zip((self.vision, self.text), ("vision", "text"), (vision, text),
+                                                  model_choices(installed, vision, text)):
                 combo.blockSignals(True)
                 combo.clear()
-                combo.addItems(names)
-                combo.setCurrentText(saved if saved in names else names[0])
+                combo.addItems(list(dict.fromkeys([saved, *choices])))
+                combo.setCurrentText(saved)
                 combo.blockSignals(False)
-                self.store(key, combo.currentText())
+                self.store(key, saved)
+
         self.execute(work, done)
 
     def test(self, kind):

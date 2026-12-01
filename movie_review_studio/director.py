@@ -51,7 +51,8 @@ class VisionProvider:
 
     @classmethod
     def from_environment(cls, model_override=None, *, text_only=False):
-        url = (os.getenv("MRS_TEXT_URL", "http://127.0.0.1:11434/v1") if text_only
+        from .local_ai import endpoint
+        url = (os.getenv("MRS_TEXT_URL", endpoint() + "/v1") if text_only
                else os.getenv("MRS_AI_URL", "")).strip()
         model = (model_override or os.getenv("MRS_TEXT_MODEL" if text_only else "MRS_AI_MODEL", "")).strip()
         if text_only and "moondream" in model.lower():

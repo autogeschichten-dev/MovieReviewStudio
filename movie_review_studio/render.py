@@ -413,12 +413,12 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         stage("Validating selected source footage…")
         clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
                                      nonlinear=bool(visual and visual.get("enabled")))
-        if stills:
+        if visual and visual.get("enabled"):
             from .model import adjacent_conflict
             entries = timeline_entries(clips, movie.fps)
             hidden = {row for still in stills for row in range(still.row, still.row + still.count)}
             visible = [entry.segment for row, entry in enumerate(entries) if row not in hidden]
-            if not any(a.start > b.start for a, b in zip(visible, visible[1:])):
+            if stills and not any(a.start > b.start for a, b in zip(visible, visible[1:])):
                 raise ValueError("The visible movie clips remain in source order. Regenerate the non-linear visual timeline.")
             diagnostics["visible_movie_regions"] = {name: sum(region(clip, analysis.frames) == number for clip in visible)
                                                      for number, name in enumerate(REGIONS)}

@@ -260,9 +260,6 @@ def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None
                 break
     coverage = 100 * covered / total
     stats.update(image_frames=covered, image_coverage=coverage)
-    if strict and not lower <= coverage <= upper:
-        raise ValueError(f"Image coverage is {coverage:.1f}%. Add distinct approved images matched to narration "
-                         f"to reach {lower}–{upper}% of the complete export.")
     return tuple(sorted(chosen, key=lambda still: still.row)), stats
 
 

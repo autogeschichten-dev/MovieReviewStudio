@@ -48,6 +48,7 @@ class Job(QRunnable):
     def __init__(self, operation):
         super().__init__()
         self.operation = operation
+        self.diagnostics = None
         self.signals = JobSignals()
         self.cancel = Event()
 
@@ -68,9 +69,24 @@ class Job(QRunnable):
         except Cancelled:
             self.signals.error.emit("")
         except Exception as error:
-            logging.exception("Background operation failed")
-            self.signals.error.emit(str(error))
+            import traceback
+            from .session_diagnostics import redact
+            detail = redact(traceback.format_exc())
+            logging.error("Background operation failed\n%s", detail)
+            if self.diagnostics:
+                from .planning import record
+                try:
+                    record(self.diagnostics, result="failed", traceback=detail)
+                except OSError:
+                    logging.warning("Session diagnostic was unavailable.")
+            self.signals.error.emit(redact(error))
         else:
+            if self.diagnostics:
+                from .planning import record
+                try:
+                    record(self.diagnostics, result="completed")
+                except OSError:
+                    logging.warning("Session diagnostic was unavailable.")
             self.signals.result.emit(result)
         finally:
             cancellation.reset(token)
@@ -115,6 +131,7 @@ class Studio(QMainWindow):
         self.cache = cache
         self.project_path = None
         self.export_diagnostics = None
+        self.session_report = None
         self.movie_range = None
         self.scrub_graphic = None
         font_families()
@@ -437,6 +454,7 @@ class Studio(QMainWindow):
         self.load_player(path, "Branding intro", muted=not branding.get("audio", True))
 
     def configure_film_card(self):
+        from . import credentials, image_providers
         from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QInputDialog
         dialog = QDialog(self)
         dialog.setWindowTitle("Film Information Manager")
@@ -453,23 +471,36 @@ class Studio(QMainWindow):
         for key, field in fields.items():
             form.addRow(metadata_fields[key], field)
         poster = QLineEdit(self.film_card.get("poster", ""))
-        key = QLineEdit(ai_settings().value("production/omdb_key", "", str))
+        key = QLineEdit(credentials.load("omdb_key"))
         key.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("OMDb API key (optional)", key)
-        tmdb_key = QLineEdit(ai_settings().value("production/tmdb_key", "", str))
+        tmdb_key = QLineEdit(credentials.load("tmdb_key"))
         tmdb_key.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow("TMDB API key (optional)", tmdb_key)
+        form.addRow("TMDB v3 API key (optional)", tmdb_key)
+        tmdb_token = QLineEdit(credentials.load("tmdb_token"))
+        tmdb_token.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("TMDB API Read Access Token (optional)", tmdb_token)
+
+        def test_provider(name):
+            api_key = tmdb_key.text().strip() if name == "TMDB" else key.text().strip()
+            token = tmdb_token.text().strip()
+            self.background(f"Testing {name}…",
+                            lambda _: image_providers.tmdb_connection(api_key, token) if name == "TMDB"
+                            else image_providers.omdb_connection(api_key), self.statusBar().showMessage)
+
+        form.addRow(self.button("Test TMDB Connection", lambda: test_provider("TMDB")))
+        form.addRow(self.button("Test OMDb Connection", lambda: test_provider("OMDb")))
         looked_up = False
 
         def lookup_tmdb():
             imdb = fields["imdb_id"].text().strip()
             tmdb = fields["tmdb_id"].text().strip()
             from .image_providers import request_json
-            api_key = tmdb_key.text()
+            api_key, token = tmdb_key.text(), tmdb_token.text().strip()
             title, year = fields["title"].text().strip(), fields["year"].text().strip()
             self.background("Loading film information by external ID…",
                             lambda _: production.tmdb_details(self.cache, api_key, imdb=imdb, tmdb=tmdb,
-                                                              title=title, year=year, requester=request_json), populate)
+                                                              title=title, year=year, requester=request_json, token=token), populate)
         form.addRow("Poster", poster)
 
         def pick_poster():
@@ -593,8 +624,9 @@ class Studio(QMainWindow):
                     if updated.get(field) == self.film_card.get(field):
                         updated[field] = ""
             self.film_card = updated
-            ai_settings().setValue("production/omdb_key", key.text().strip())
-            ai_settings().setValue("production/tmdb_key", tmdb_key.text().strip())
+            credentials.save("omdb_key", key.text())
+            credentials.save("tmdb_key", tmdb_key.text())
+            credentials.save("tmdb_token", tmdb_token.text())
             self.invalidate_preview()
             self.refresh()
             if self.project_path is not None:
@@ -792,6 +824,16 @@ class Studio(QMainWindow):
         self.duration_details.setWordWrap(True)
         options.addWidget(self.duration_details, 1)
         self.smart_page.addLayout(options)
+        imported = QHBoxLayout()
+        self.smart_action = self.button("Generate Smart Montage", self.smart_montage)
+        self.smart_action.setObjectName("primary")
+        self.smart_action.setToolTip("Imported Narration — Smart Cinematic Montage")
+        imported.addWidget(self.smart_action)
+        imported.addWidget(self.button("Import commentary TXT…", self.import_commentary_text))
+        self.smart_checklist = QLabel()
+        self.smart_checklist.setWordWrap(True)
+        imported.addWidget(self.smart_checklist, 1)
+        self.smart_page.addLayout(imported)
         self.editor_status = QLabel()
         self.editor_status.setStyleSheet("color: #aebed3;")
         self.statusBar().messageChanged.connect(self.editor_status.setText)
@@ -842,7 +884,7 @@ class Studio(QMainWindow):
         coverage = sum(image.frames for image in self.image_slots) * 100 / frames if frames else 0
         message = f"{len(self.image_slots)} images scheduled · {coverage:.1f}% screen coverage."
         if coverage < 19:
-            message += " Add approved images or timed narration in Visual Editor to reach 19–21%."
+            message += " Export can continue with movie footage. Add approved images and timed narration in Visual Editor to approach the target."
         return message
 
     def auto_place_images(self):
@@ -1207,15 +1249,18 @@ class Studio(QMainWindow):
             cues = transcript["segments"]
             if cues:
                 audio = replace(audio, captions=tuple((float(c["start"]), float(c["end"])) for c in cues))
-            vision = (local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, models[visual_model])
-                      if vision_available else None)
+            digest = models.get(visual_model) or local_ai.VisionBatch.remembered_digest(self.cache, visual_model)
+            vision = local_ai.VisionBatch(self.movie, analysis, self.cache, visual_model, digest) if digest else None
+            self.record_session(stage="Ollama checked", server_detected=bool(models),
+                                selected_model=visual_model, model_available=vision_available,
+                                cached_model_digest=bool(digest), dialogue=dialogue_status)
             goal = adaptive.narration_frames(self.voice_recording, self.movie.fps) / self.movie.fps if adapt else target
             if adapt and include_highlights and self.movie.has_audio:
                 goal += self.native_reserve() if self.cinema_settings.get("extended") else 25
             elif not adapt and self.cinema_settings.get("production"):
                 _, brand_frames = self.branding_frames(analysis.candidates[:1])
                 goal -= brand_frames / self.movie.fps
-            local_planner = provider and provider.url == local_ai.OLLAMA + "/v1/chat/completions"
+            local_planner = provider and provider.url == local_ai.endpoint() + "/v1/chat/completions"
             if local_planner and vision is not None:
                 try:
                     local_ai.release_model(provider.model)
@@ -1227,7 +1272,7 @@ class Studio(QMainWindow):
                 nonlocal failed_observations
                 if vision is None:
                     return {}
-                read_only = only_cached or bool(cache_only) or (resume and cache_only is None)
+                read_only = not vision_available or only_cached or bool(cache_only) or (resume and cache_only is None)
                 try:
                     result = vision.describe(clips, report, observe=report, cache_only=read_only,
                                              allow_empty=cache_only is not None or action != "analyze")
@@ -1274,6 +1319,7 @@ class Studio(QMainWindow):
                 except RuntimeError:
                     logging.warning("The completed review was retained after a text model unload error.", exc_info=True)
             settings = dict(self.cinema_settings, omit_auto_audio=not include_highlights)
+            clips = self.recover_opening(clips, analysis, settings, min_gap, progress)
             clips = adaptive.native_audio(clips, settings, self.movie.has_audio, self.movie.fps, min_gap)
             clips = self.editorial_order(clips, self.movie, analysis, min_gap, script)
             return analysis, audio, clips, script, failed_observations, dialogue_status
@@ -1300,8 +1346,33 @@ class Studio(QMainWindow):
             label = "AI draft ready" if self.script else "Montage ready"
             self.statusBar().showMessage(f"{label} · {failed} skipped/failed scenes · dialogue: {dialogue_status}")
 
+        recovery_pending = False
+
         def failed(message):
+            nonlocal recovery_pending
             from .planning import record
+            if (not recovery_pending and message and "ollama" in message.lower()
+                    and any(word in message.lower() for word in ("refused", "timed out", "could not reach"))):
+                recovery_pending = True
+
+                def recovered(available):
+                    if available and source_key == self.source_key:
+                        launch(False)
+                    else:
+                        failed("Ollama remains unavailable. Reconnect and use Retry Planning Only.")
+
+                def probe(progress):
+                    from time import sleep
+                    for _ in range(4):
+                        try:
+                            local_ai.discover()
+                            return True
+                        except RuntimeError:
+                            progress("Waiting for local Ollama · completed evidence preserved")
+                            sleep(1)
+                    return False
+                self.background("Checking whether Ollama has recovered…", probe, recovered)
+                return
             record(report_path, failure=message)
             self.recovery_status.setText(message)
             self.recovery_panel.show()
@@ -1598,6 +1669,34 @@ class Studio(QMainWindow):
         self.timeline.selected.connect(self.select_row)
         return self.panel(layout)
 
+    def open_session_report(self):
+        if not self.session_report or not self.session_report.is_file():
+            raise ValueError("Run an operation to create an execution diagnostic.")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.session_report)))
+
+    def record_session(self, **fields):
+        if self.session_report:
+            from .planning import record
+            try:
+                record(self.session_report, **fields)
+            except OSError:
+                logging.warning("Could not add to the execution diagnostic.")
+
+    def smart_montage(self):
+        if not any(self.voice_parts):
+            raise ValueError("Import narration audio in Voice-over Manager before generating a smart montage.")
+        self.generate(imported=True)
+
+    def import_commentary_text(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import original commentary", "", "Text (*.txt)")
+        if path:
+            text = Path(path).read_text(encoding="utf-8-sig").strip()
+            if not text:
+                raise ValueError("The commentary TXT file is empty.")
+            self.record_edit()
+            self.visual = dict(self.visual, commentary=text)
+            self.statusBar().showMessage("Commentary text imported. It will be aligned against narration timestamps.")
+
     def final_tab(self):
         layout = QVBoxLayout()
         self.final_summary = QLabel()
@@ -1618,6 +1717,7 @@ class Studio(QMainWindow):
         layout.addWidget(self.button("Save timeline validation report…", self.save_timeline_report))
         layout.addWidget(self.button("Open previous audio allocation report…", self.open_audio_allocation))
         layout.addWidget(self.button("Open export diagnostics…", self.open_export_diagnostics))
+        layout.addWidget(self.button("Open current execution diagnostic…", self.open_session_report))
         self.export_button = self.button("Validate and export MP4…", self.export)
         self.export_button.setObjectName("primary")
         layout.addWidget(self.export_button)
@@ -1652,6 +1752,13 @@ class Studio(QMainWindow):
         self.cancel_button.setEnabled(True)
         self.statusBar().showMessage(message)
         self.job = Job(operation)
+        from .session_diagnostics import start
+        try:
+            self.session_report = start(self.cache, self.source_key, self.visual.get("workflow", "standard"), message,
+                                        analysis_cached=self.analysis is not None, movie_fps=self.movie.fps if self.movie else None)
+            self.job.diagnostics = self.session_report
+        except OSError:
+            logging.warning("Could not create the execution diagnostic.")
         started = monotonic()
         stage_start = started
         stage = ""
@@ -1962,7 +2069,8 @@ class Studio(QMainWindow):
                         if not adapt and not production_mode:
                             raise
                         notices.append("Narration timing cues were unavailable. Using imported narration boundaries where available.")
-                if self.visual.get("enabled") and self.visual.get("assets") and not cues:
+                imported = self.visual.get("workflow") == "imported narration"
+                if (imported or (self.visual.get("enabled") and self.visual.get("assets"))) and not cues:
                     try:
                         cues = narration.transcript(recording, parts, captions, self.cache, progress)
                     except (OSError, RuntimeError, ValueError):
@@ -1988,10 +2096,29 @@ class Studio(QMainWindow):
                                      "Add a narration pause or change the audio mode of the affected clip. "
                                      + " ".join(omissions))
                 picture = self.editorial_order(picture, movie, analysis, gap, sections)
+                if imported:
+                    from . import imported_narration
+                    commentary = self.visual.get("commentary")
+                    if commentary:
+                        try:
+                            cues = imported_narration.align_commentary(commentary, cues)
+                        except ValueError as error:
+                            notices.append(f"Commentary TXT alignment unavailable · {error}")
+                    model = ai_settings().value("vision", local_ai.DEFAULT_MODEL, str)
+                    picture, matching = imported_narration.rank_picture(
+                        movie, analysis, picture, cues, schedule, self.cache, model, gap, progress)
+                    notices.append(matching)
+                self.record_session(stage="narration synchronized", narration_samples=recording.frames,
+                                    planned_samples=length, frames=sum(clip.frames for clip in picture),
+                                    cue_count=len(cues), schedule=schedule,
+                                    selections=[(clip.start, clip.end, clip.role) for clip in picture])
                 bed = narration.materialize(recording, schedule, length, self.cache)
                 evidence = audio_evidence(bed, self.cache, progress)
             except (OSError, RuntimeError, ValueError) as error:
-                return recording, str(error)
+                import traceback
+                from .session_diagnostics import redact
+                self.record_session(stage="narration synchronization failed", traceback=redact(traceback.format_exc()))
+                return recording, redact(error)
             return recording, (picture, sections, bed, evidence, {
                 "stamp": self.voice_edit_stamp(picture, sections), "schedule": schedule,
                 "length": length, "aligned": aligned, "fit": fit or adapt, "adaptive": adapt, "notices": notices,
@@ -2198,16 +2325,24 @@ class Studio(QMainWindow):
             progress("Audio analysis unavailable. Using visual shot analysis.")
             return AudioEvidence()
 
+    def recover_opening(self, clips, analysis, settings, gap, progress):
+        if not (settings.get("production") and self.movie.has_audio and not settings.get("omit_auto_audio")
+                and not settings.get("disable_Opening")):
+            return clips
+        from .export_footage import recover_opening
+        return recover_opening(self.movie, analysis, clips, gap, progress,
+                               nonlinear=self.visual.get("enabled", False), record=self.record_session)
+
     def native_reserve(self):
         config = self.cinema_settings
         return (sum((15 if role == "Opening" and config.get("production") else config[role.lower()])
                     for role in ("Opening", "Ending") if not config.get(f"disable_{role}"))
                 + sum(config.get(f"length_{i}", config["length"]) for i in range(1, config["count"] + 1)))
 
-    def generate(self):
+    def generate(self, *, imported=False):
         self.require_movie()
         if self.adaptive_duration() and any(self.voice_parts) and not self.voice_recording:
-            self.measure_voice(self.generate)
+            self.measure_voice(lambda: self.generate(imported=imported))
             return
         locked = [clip for clip in self.clips if clip.locked and not clip.highlight]
         if self.clips and QMessageBox.question(
@@ -2221,8 +2356,16 @@ class Studio(QMainWindow):
         target = self.target.value()
         min_gap = self.source_gap.value()
         adapt = bool(self.adaptive_duration() and self.voice_recording)
-        if adapt and self.script:
+        if adapt and self.script and not imported:
             raise ValueError("Use AI Director or Merge & Synchronize to retain commentary-linked footage.")
+        if imported:
+            self.record_edit()
+            self.visual = dict(self.visual, workflow="imported narration")
+            self.duration_mode = "adaptive"
+            adapt = bool(self.voice_recording)
+            if not adapt:
+                self.measure_voice(lambda: self.generate(imported=True))
+                return
         self.tabs.setCurrentIndex(1)
 
         def build(progress):
@@ -2250,6 +2393,7 @@ class Studio(QMainWindow):
                                  goal, evidence, progress, min_gap=min_gap, adaptive=adapt,
                                  nonlinear=self.visual.get("enabled", False))
             validate(clips, self.movie.fps, analysis.frames, has_audio=self.movie.has_audio, min_gap=min_gap)
+            clips = self.recover_opening(clips, analysis, self.cinema_settings, min_gap, progress)
             clips = adaptive.native_audio(clips, self.cinema_settings, self.movie.has_audio, self.movie.fps, min_gap)
             return analysis, evidence, self.editorial_order(clips, self.movie, analysis, min_gap)
 
@@ -3087,6 +3231,16 @@ class Studio(QMainWindow):
                                      for number, clip in enumerate(self.highlights, 1)])
         if self.highlights:
             self.highlight_list.setCurrentIndex(max(0, min(index, len(self.highlights) - 1)))
+        imported = bool(any(self.voice_parts))
+        self.smart_action.setEnabled(bool(movie and imported))
+        required = (f"Movie {'ready' if movie else 'required'} · Narration {'imported' if imported else 'required'} · "
+                    f"Timing {'ready' if self.image_cues() else 'SRT/VTT or local transcription'}")
+        additions = (("Branding", bool(brand_frames) or bool(self.branding.get("enabled") and self.branding.get("path"))),
+                     ("Music", bool(self.music)), ("Film metadata", bool(self.film_card.get("title"))),
+                     ("Approved images", any(editorial.approved_image(asset) for asset in self.visual.get("assets", ()))),
+                     ("Cached analysis", self.analysis is not None))
+        self.smart_checklist.setText(required + "\nOptional · " +
+                                     " · ".join(f"{name} {'✓' if available else '—'}" for name, available in additions))
         self.image_slots, visual_stats = editorial.plan(
             self.clips, movie.fps, self.branding, self.visual, self.script, self.source_gap.value(),
             film=self.film_card, timed=self.image_timing()

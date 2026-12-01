@@ -92,7 +92,8 @@ def atomic_json(path: Path, payload):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            json.dump(payload, stream, ensure_ascii=False)
+            from .timing_json import exact
+            json.dump(exact(payload), stream, ensure_ascii=False)
             stream.close()
             temporary.replace(path)
         finally:

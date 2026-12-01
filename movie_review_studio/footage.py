@@ -20,6 +20,27 @@ class Evidence:
     display_lettering: bool = False
 
 
+def active_picture(frames):
+    """Crop only stable, symmetric dark mattes supported across the clip."""
+    gray = np.stack([cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames])
+    h, w = gray.shape[1:]
+
+    def edges(axis):
+        values = gray if axis == 1 else gray.transpose(0, 2, 1)
+        dark = ((values <= 18).mean(axis=2) >= .98).mean(axis=0) >= .9
+        size = len(dark)
+        first = next((i for i, valid in enumerate(dark) if not valid), size)
+        last = next((i for i, valid in enumerate(dark[::-1]) if not valid), size)
+        if (size * .025 <= min(first, last) and max(first, last) <= size * .23
+                and abs(first - last) <= size * .04):
+            return first, last
+        return 0, 0
+
+    top, bottom = edges(1)
+    left, right = edges(2)
+    return (left, top, w - right, h - bottom)
+
+
 def observe(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape

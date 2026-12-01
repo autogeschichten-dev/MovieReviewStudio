@@ -7,7 +7,10 @@ import os
 from pathlib import Path
 import tempfile
 import sys
-from time import monotonic
+from time import monotonic, sleep
+import shutil
+import subprocess
+from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -28,6 +31,58 @@ class ObservationError(RuntimeError):
     pass
 
 
+class OllamaUnavailable(RuntimeError):
+    pass
+
+
+class OllamaRefused(OllamaUnavailable):
+    pass
+
+
+def validate_endpoint(address):
+    parsed = urlsplit(address.strip())
+    if (parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or parsed.username or parsed.password or parsed.path not in {"", "/"}
+            or parsed.query or parsed.fragment or parsed.port == 0):
+        raise ValueError("Use a local Ollama address such as http://127.0.0.1:11434.")
+    return address.strip().rstrip("/")
+
+
+def endpoint():
+    from PySide6.QtCore import QSettings
+    settings = QSettings("MovieReviewStudio", "LocalAI")
+    return validate_endpoint(settings.value("ollama_endpoint", OLLAMA, str))
+
+
+def executable():
+    located = shutil.which("ollama")
+    if located:
+        return located
+    base = os.getenv("LOCALAPPDATA")
+    installed = Path(base, "Programs", "Ollama", "ollama.exe") if base else None
+    return str(installed) if installed and installed.is_file() else ""
+
+
+def start_server():
+    """Start a server only on a confirmed refused endpoint."""
+    try:
+        return discover()
+    except OllamaRefused:
+        command = executable()
+        if not command:
+            raise ValueError("Install Ollama from https://ollama.com/download, then click Reconnect.")
+    address = endpoint()
+    subprocess.Popen([command, "serve"], env=dict(os.environ, OLLAMA_HOST=urlsplit(address).netloc),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    for _ in range(8):
+        try:
+            return discover()
+        except OllamaRefused:
+            sleep(.5)
+    raise OllamaUnavailable("Ollama did not become reachable after startup. Click Reconnect to retry.")
+
+
 def request(route, payload=None, timeout=5, trace=None):
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     from .director import NoRedirect
@@ -38,7 +93,7 @@ def request(route, payload=None, timeout=5, trace=None):
             safe["images"] = [{"base64_characters": len(image)} for image in safe["images"]]
         trace({"route": route, "request": safe})
     try:
-        with opener.open(Request(OLLAMA + route, data=body, headers={"Content-Type": "application/json"}),
+        with opener.open(Request(endpoint() + route, data=body, headers={"Content-Type": "application/json"}),
                          timeout=timeout) as response:
             raw = response.read(8_000_000).decode("utf-8", errors="replace")
             if trace:
@@ -56,8 +111,10 @@ def request(route, payload=None, timeout=5, trace=None):
         if trace:
             trace({"transport_error": str(reason)})
         if isinstance(reason, TimeoutError):
-            raise RuntimeError(f"Local Ollama timed out on {route}.") from None
-        raise RuntimeError("Could not reach Ollama at 127.0.0.1:11434.") from None
+            raise OllamaUnavailable(f"Local Ollama timed out on {route}.") from None
+        if isinstance(reason, ConnectionRefusedError) or getattr(reason, "winerror", None) == 10061:
+            raise OllamaRefused(f"Ollama refused the connection at {endpoint()}.") from None
+        raise OllamaUnavailable(f"Could not reach Ollama at {endpoint()}.") from None
     except ValueError:
         raise RuntimeError(f"Ollama returned an invalid HTTP response for {route}.") from None
 
@@ -172,8 +229,25 @@ class VisionBatch:
     def __init__(self, movie, analysis, cache, model, digest):
         self.movie, self.analysis, self.cache = movie, analysis, cache
         self.model, self.digest = model, digest
+        if digest:
+            self.remember_digest(cache, model, digest)
         self.source_key = identity(movie.path)
         self.loaded = False
+
+    @staticmethod
+    def digest_path(cache, model):
+        return cache / f"vision-model-{sha256(model.encode()).hexdigest()}.json"
+
+    @classmethod
+    def remember_digest(cls, cache, model, digest):
+        atomic_json(cls.digest_path(cache, model), digest)
+
+    @classmethod
+    def remembered_digest(cls, cache, model):
+        try:
+            return json.loads(cls.digest_path(cache, model).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
 
     def observation_path(self, clip):
         stamp = f"{self.source_key}:{self.model}:{self.digest}:{clip.start}:{clip.end}:v1"

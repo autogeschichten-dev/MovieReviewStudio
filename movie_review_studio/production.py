@@ -117,12 +117,12 @@ def movie_details(cache, key, imdb_id):
     return fields
 
 
-def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=None):
+def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=None, token=""):
     """Enrich the selected film through an explicit external ID."""
     import re
 
-    if not key.strip():
-        raise ValueError("Set a TMDB API key to retrieve TMDB metadata.")
+    from .image_providers import tmdb_auth
+    auth = tmdb_auth(key, token)
     if ((not imdb and not tmdb and (not title or not re.fullmatch(r"[0-9]{4}", year))) or (imdb and not re.fullmatch(r"tt\d{5,}", imdb))
             or (tmdb and not re.fullmatch(r"[0-9]+", tmdb))):
         raise ValueError("Enter a valid IMDb or TMDB ID, or confirm the title and four-digit release year.")
@@ -132,7 +132,11 @@ def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=N
         return loads(cache_path.read_text(encoding="utf-8"))
 
     def request(path, **params):
-        return (requester or json_request)("https://api.themoviedb.org/3/" + path + "?" + urlencode({"api_key": key.strip(), **params}))
+        url = "https://api.themoviedb.org/3/" + path + "?" + urlencode({**auth, **params})
+        if token:
+            from .image_providers import request_json
+            return (requester or request_json)(url, bearer=token)
+        return (requester or json_request)(url)
 
     if not tmdb:
         if imdb:

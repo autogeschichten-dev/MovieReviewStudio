@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QAbstractItemView)
 
 from . import editorial, image_providers, image_research, narration
-from .ai_settings import settings as ai_settings
+from . import credentials
 from .media import identity
 
 
@@ -357,13 +357,13 @@ def open_visual_editor(studio, *, research_now=False):
     def research(missing_only=False):
         spoken = image_narration.get("cues") or cues
         image_research.queries(film, spoken)
-        key = ai_settings().value("production/tmdb_key", "", str).strip()
+        key, token = credentials.tmdb()
         studio.background("Researching images online…", lambda progress: image_providers.discovery(
-            studio.cache, film, spoken, assets, key, progress, missing_only=missing_only), review)
+            studio.cache, film, spoken, assets, key, progress, missing_only=missing_only, token=token), review)
 
     def test_connections():
-        key = ai_settings().value("production/tmdb_key", "", str).strip()
-        studio.background("Testing live image providers…", lambda progress: image_providers.connections(key, progress),
+        key, token = credentials.tmdb()
+        studio.background("Testing live image providers…", lambda progress: image_providers.connections(key, progress, token=token),
                           lambda status: review(([], status)))
 
     def add_official():

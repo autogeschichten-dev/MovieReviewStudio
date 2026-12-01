@@ -39,7 +39,7 @@ def public_image(url, hosts=()):
         raise ValueError("Image URLs must resolve to public internet addresses.")
 
 
-def fetch(url, *, limit, progress=None, image_hosts=None):
+def fetch(url, *, limit, progress=None, image_hosts=None, bearer=""):
     https_url(url)
 
     class Redirect(HTTPRedirectHandler):
@@ -54,7 +54,10 @@ def fetch(url, *, limit, progress=None, image_hosts=None):
     try:
         if image_hosts is not None:
             public_image(url, image_hosts)
-        with build_opener(Redirect()).open(Request(url, headers={"User-Agent": USER_AGENT}), timeout=10) as reply:
+        headers = {"User-Agent": USER_AGENT}
+        if bearer:
+            headers["Authorization"] = "Bearer " + bearer
+        with build_opener(Redirect()).open(Request(url, headers=headers), timeout=10) as reply:
             total = int(reply.headers.get("Content-Length", "0") or 0)
             if total > limit:
                 raise ValueError("The provider response exceeds the download limit.")
@@ -81,27 +84,53 @@ def fetch(url, *, limit, progress=None, image_hosts=None):
     return bytes(data)
 
 
-def request_json(url):
-    payload = json.loads(fetch(url, limit=4_000_000))
+def request_json(url, *, bearer=""):
+    payload = json.loads(fetch(url, limit=4_000_000, bearer=bearer))
     if not isinstance(payload, dict) or payload.get("error"):
         raise ValueError("The provider returned an API error.")
     return payload
 
 
-def tmdb_images(cache, film, key, *, probe=False):
-    if not key.strip():
-        raise ValueError("Add a TMDB API key in Film Information Manager.")
+def tmdb_auth(key, token=""):
+    if not token and key.lstrip().startswith("eyJ"):
+        raise ValueError("Use the TMDB API Read Access Token field for a bearer token.")
+    if not token and not key.strip():
+        raise ValueError("Enter a TMDB v3 API key or API Read Access Token.")
+    return {"api_key": key.strip()} if not token else {}
+
+
+def tmdb_connection(key, token=""):
+    params = tmdb_auth(key, token)
+    endpoint = "https://api.themoviedb.org/3/configuration?" + urlencode(params)
+    data = request_json(endpoint, bearer=token) if token else request_json(endpoint)
+    if "images" not in data:
+        raise ValueError("TMDB returned an unexpected configuration response.")
+    return "TMDB connection verified."
+
+
+def omdb_connection(key):
+    if not key:
+        raise ValueError("Enter an OMDb API key.")
+    data = request_json("https://www.omdbapi.com/?" + urlencode({"apikey": key, "i": "tt0166896"}))
+    if data.get("Response") != "True":
+        raise ValueError(data.get("Error", "OMDb refused the request."))
+    return "OMDb connection verified."
+
+
+def tmdb_images(cache, film, key, *, probe=False, token=""):
+    params = tmdb_auth(key, token)
     if probe:
-        request_json("https://api.themoviedb.org/3/configuration?" + urlencode({"api_key": key}))
+        tmdb_connection(key, token)
     details = production.tmdb_details(cache, key, imdb=film.get("imdb_id", ""), tmdb=film.get("tmdb_id", ""),
                                       title=film.get("title", ""), year=image_research.release_year(film),
-                                      requester=request_json)
+                                      requester=request_json, token=token)
     if (image_research.release_year(details) != image_research.release_year(film)
             or not ({image_research.normalize(film.get(name, "")) for name in ("title", "original_title")}
                     & {image_research.normalize(details.get(name, "")) for name in ("title", "original_title")} - {""})):
         raise ValueError("The TMDB record does not match the saved film title and release year.")
     movie_id = details["tmdb_id"]
-    data = request_json(f"https://api.themoviedb.org/3/movie/{movie_id}/images?" + urlencode({"api_key": key}))
+    url = f"https://api.themoviedb.org/3/movie/{movie_id}/images?" + urlencode(params)
+    data = request_json(url, bearer=token) if token else request_json(url)
     rows = []
     for group, category, label in (("backdrops", "stills", "Film still or backdrop"), ("posters", "publicity", "Poster")):
         for entry in data.get(group, ())[:40]:
@@ -138,19 +167,19 @@ def openverse(cache, query, *, scope=""):
     return rows
 
 
-def discovery(cache, film, cues, assets, key, progress, *, missing_only=False):
+def discovery(cache, film, cues, assets, key, progress, *, missing_only=False, token=""):
     rows, status = [], {}
     rejected = {}
     providers = (
         (COMMONS, lambda: image_research.research(cache, film, cues, assets, editorial.commons, progress,
                                                 missing_only=missing_only, rejected=rejected)),
-        (TMDB, lambda: tmdb_images(cache, film, key)),
+        (TMDB, lambda: tmdb_images(cache, film, key, token=token)),
         (OPENVERSE, lambda: image_research.research(cache, film, cues, assets, openverse, progress,
                                                   missing_only=missing_only, rejected=rejected)),
     )
     known = {row.get("download") for row in assets}
     for name, search in providers:
-        if name == TMDB and not key:
+        if name == TMDB and not (key or token):
             status[name] = "Set an API key to search TMDB."
             continue
         progress(f"Searching {name}…")
@@ -173,7 +202,7 @@ def discovery(cache, film, cues, assets, key, progress, *, missing_only=False):
     return rows[:80], status
 
 
-def connections(key, progress):
+def connections(key, progress, *, token=""):
     checks = [(COMMONS, "https://commons.wikimedia.org/w/api.php?action=query&meta=siteinfo&format=json"),
               (OPENVERSE, "https://api.openverse.org/v1/images/?q=Tokyo&page_size=1")]
     if key:
@@ -190,8 +219,13 @@ def connections(key, progress):
             result[name] = str(error)
         else:
             result[name] = "Connected · live API response verified"
-    if not key:
-        result[TMDB] = "Set an API key to test TMDB."
+    if token:
+        try:
+            result[TMDB] = tmdb_connection("", token)
+        except ValueError as error:
+            result[TMDB] = str(error)
+    elif not key:
+        result[TMDB] = "Set an API key or read token to test TMDB."
     return result
 
 
