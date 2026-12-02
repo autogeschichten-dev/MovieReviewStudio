@@ -132,22 +132,25 @@ def normalize_rights(asset):
     return dict(asset)
 
 
-def plan(clips, fps, branding, config, sections, gap, *, strict=False, film=None, timed=()):
+def require_publication_rights(config):
+    if config.get("enabled") and config.get("movie_rights") not in APPROVED:
+        raise ValueError("Document permission or a copyright-exception basis for the movie in Visual Editor.")
+
+
+def plan(clips, fps, branding, config, sections, gap, *, film=None, timed=()):
     from .image_research import asset_eligible, relevance
 
     film = film or {}
     entries = timeline_entries(clips, fps)
     brand_at, brand_frames = branding_timing(clips, fps, branding)
     total = sum(c.frames for c in clips) + brand_frames
-    percentage = config.get("coverage", 20)
-    lower, upper = max(19, percentage - 1), min(21, percentage + 1)
-    target = round(Fraction(total * percentage, 100))
+    percentage = min(20, config.get("coverage", 20))
+    lower, upper = max(19, percentage - 1), min(20, percentage + 1)
+    target = total * percentage // 100
     stats = {"total_frames": total, "image_frames": 0, "image_coverage": 0.0,
              "target_image_frames": target, "duplicates_rejected": 0}
     if not config.get("enabled") or not total:
         return (), stats
-    if strict and config.get("movie_rights") not in APPROVED:
-        raise ValueError("Document permission or a copyright-exception basis for the movie in Visual Editor.")
     by_range = {(a, b): section for section in sections for a, b, _ in section.evidence}
     by_id = {section.id: section for section in sections}
     opportunities = []

@@ -58,12 +58,11 @@ class EditorialTests(TestCase):
                                          has_faces=False)
             self.assertEqual(result, expected)
 
-    def test_insufficient_image_rights_and_coverage_block_export_plan(self):
+    def test_publication_rights_check_is_separate_from_image_planning(self):
         clips = [cut(i) for i in range(0, 100, 10)]
         with self.assertRaisesRegex(ValueError, "Document permission"):
-            editorial.plan(clips, Fraction(5), {}, {"enabled": True}, (), 5, strict=True)
-        stills, stats = editorial.plan(clips, Fraction(5), {}, dict(enabled=True, movie_rights="authorized"),
-                                       (), 5, strict=True)
+            editorial.require_publication_rights({"enabled": True})
+        stills, stats = editorial.plan(clips, Fraction(5), {}, {"enabled": True}, (), 5)
         self.assertEqual(stills, ())
         self.assertEqual(stats["image_coverage"], 0)
 

@@ -57,7 +57,7 @@ class ImageResearchTests(TestCase):
             self.assertFalse(editorial.plan(clips, Fraction(5), {}, without_note, (), 5, film=FILM,
                                             timed=[(50, 75, "Hirayama sweeps.")])[0])
             timed = [(50, 75, "Hirayama sweeps."), (75, 100, "Wim Wenders frames the scene.")]
-            stills, stats = editorial.plan(clips, Fraction(5), {}, config, (), 5, film=FILM, timed=timed, strict=True)
+            stills, stats = editorial.plan(clips, Fraction(5), {}, config, (), 5, film=FILM, timed=timed)
             self.assertEqual(stills[0].position, 50)
             self.assertEqual(stats["image_coverage"], 20)
             self.assertFalse(editorial.plan(clips, Fraction(5), {}, config, (), 5,

@@ -55,7 +55,7 @@ class CommentaryTests(TestCase):
         config = dict(enabled=True, movie_rights="unknown")
         editorial.plan(clips, 1, {}, config, [], 5)
         with self.assertRaisesRegex(ValueError, "copyright-exception"):
-            editorial.plan(clips, 1, {}, config, [], 5, strict=True)
+            editorial.require_publication_rights(config)
         asset = dict(status="authorized", note="Written permission", license="Rights holder authorization required")
         self.assertEqual(editorial.normalize_rights(asset)["license"], "See documented usage basis")
 

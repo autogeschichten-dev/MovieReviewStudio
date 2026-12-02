@@ -50,7 +50,7 @@ def open_visual_editor(studio, *, research_now=False):
     enabled.setChecked(config.get("enabled", False))
     form.addRow(enabled)
     coverage = QSpinBox()
-    coverage.setRange(19, 21)
+    coverage.setRange(19, 20)
     coverage.setValue(config.get("coverage", 20))
     coverage.setSuffix("%")
     form.addRow("Image coverage target", coverage)

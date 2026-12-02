@@ -103,7 +103,7 @@ class ProductionExportTests(TestCase):
     def test_ai_director(self):
         self.check_workflow(directed=True)
 
-    def test_fast_montage_auto_places_approved_images(self):
+    def test_fast_montage_auto_places_approved_images_in_local_review(self):
         self.check_workflow(directed=False, auto_images=True)
 
     def check_workflow(self, directed, auto_images=False):
@@ -170,7 +170,7 @@ class ProductionExportTests(TestCase):
                         images.append(dict(path=str(path), status="authorized", note="Generated for test.",
                                            category="actor", subject="Richard Farnsworth", description="Actor portrait fixture",
                                            signature=editorial.image_signature(path)))
-                    studio.visual = dict(movie_rights="authorized", assets=images)
+                    studio.visual = dict(movie_rights="unknown", coverage=21, assets=images)
                     captions = root / "narration.srt"
                     captions.write_text("1\n00:00:00,000 --> 00:01:15,000\nRichard Farnsworth performance.\n", encoding="utf-8")
                     studio.voice_captions = captions
@@ -189,6 +189,7 @@ class ProductionExportTests(TestCase):
                 if auto_images:
                     self.assertTrue(studio.visual["enabled"])
                     self.assertAlmostEqual(report["image_coverage"]["image_coverage"], 20, delta=1)
+                    self.assertLessEqual(report["image_coverage"]["image_coverage"], 20)
                     self.assertTrue(all("Richard Farnsworth" in image.narration for image in studio.image_slots))
                 audio = [clip for clip in studio.clips if clip.movie_audio]
                 self.assertEqual({clip.role for clip in audio},
@@ -203,11 +204,35 @@ class ProductionExportTests(TestCase):
                 self.assertEqual(report["film_information"]["frames"], 10)
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
-                    studio.export()
+                    if auto_images:
+                        self.assertEqual(studio.local_review_button.text(), "Local Review Export")
+                        self.assertTrue(studio.local_review_button.isEnabled())
+                        with patch.object(studio, "error") as rejected:
+                            studio.export_button.click()
+                        self.assertIn("copyright-exception basis for the movie", rejected.call_args.args[0])
+                        self.assertFalse(out.exists())
+                        import json
+                        denied = json.loads(out.with_suffix(".export-diagnostics.json").read_text())
+                        self.assertEqual(denied["export_mode"], "Publication Export")
+                        self.assertIn("publication rights documentation", denied["stage"])
+                        before, scan, clips = studio.visual.copy(), studio.analysis, tuple(studio.clips)
+                        with patch("movie_review_studio.app.analyze", side_effect=AssertionError("Unexpected rescan")):
+                            studio.local_review_button.click()
+                        self.assertEqual(studio.visual, before)
+                        self.assertIs(studio.analysis, scan)
+                        self.assertEqual(tuple(studio.clips), clips)
+                    else:
+                        studio.export()
                 if auto_images:
                     import json
                     diagnostics = json.loads(out.with_suffix(".export-diagnostics.json").read_text())
                     self.assertEqual(len(diagnostics["decoded_image_checks"]), len(studio.image_slots))
+                    self.assertEqual(diagnostics["export_mode"], "Local Review Export")
+                    self.assertIn("private review only", diagnostics["publication_notice"])
+                    self.assertTrue(diagnostics["footage_source_fragments_checked"])
+                    self.assertEqual(diagnostics["video_audio_delta_seconds"], 0)
+                    self.assertTrue(diagnostics["film_overlay"]["matched_pixels"])
+                    self.assertTrue(all(row["kind"] != "unwanted" for row in diagnostics["decoded_black_intervals"]))
             movie = inspect(out)
             self.assertEqual(frame_clock(movie)[0], 75 + sum(clip.frames for clip in audio) + brand_frames)
             samples = np.frombuffer(ffmpeg("-i", str(out), "-vn", "-ac", "1", "-ar", "8000",
@@ -236,5 +261,10 @@ class ProductionExportTests(TestCase):
             self.assertLess((deviations[overlay + 10] < 10).mean(), .3)
             self.assertGreater(frames[21, 90, 160, 1], 90)
             self.assertLess(frames[21, 90, 5, :].max(), 12)
+            if auto_images and (output_folder := os.getenv("MRS_LOCAL_EXPORT_EVIDENCE")):
+                evidence = Path(output_folder)
+                evidence.mkdir(parents=True, exist_ok=True)
+                for path in (out, out.with_suffix(".export-diagnostics.json"), out.with_suffix(".timeline-validation.json")):
+                    shutil.copyfile(path, evidence / path.name)
             studio.close()
             app.processEvents()
