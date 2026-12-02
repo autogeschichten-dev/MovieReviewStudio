@@ -103,7 +103,7 @@ class ProductionExportTests(TestCase):
     def test_ai_director(self):
         self.check_workflow(directed=True)
 
-    def test_fast_montage_auto_places_approved_images_in_local_review(self):
+    def test_fast_montage_exports_approved_images_with_rights_warning(self):
         self.check_workflow(directed=False, auto_images=True)
 
     def check_workflow(self, directed, auto_images=False):
@@ -205,19 +205,13 @@ class ProductionExportTests(TestCase):
                 out = root / "review.mp4"
                 with patch("movie_review_studio.app.QFileDialog.getSaveFileName", return_value=(str(out), "")):
                     if auto_images:
-                        self.assertEqual(studio.local_review_button.text(), "Local Review Export")
-                        self.assertTrue(studio.local_review_button.isEnabled())
-                        with patch.object(studio, "error") as rejected:
-                            studio.export_button.click()
-                        self.assertIn("copyright-exception basis for the movie", rejected.call_args.args[0])
-                        self.assertFalse(out.exists())
-                        import json
-                        denied = json.loads(out.with_suffix(".export-diagnostics.json").read_text())
-                        self.assertEqual(denied["export_mode"], "Publication Export")
-                        self.assertIn("publication rights documentation", denied["stage"])
+                        self.assertEqual(studio.export_button.text(), "Export MP4")
+                        self.assertTrue(studio.export_button.isEnabled())
+                        self.assertEqual(studio.export_quality.currentText(), "High Quality")
+                        self.assertIn("documentation unresolved", studio.publication_status.text())
                         before, scan, clips = studio.visual.copy(), studio.analysis, tuple(studio.clips)
                         with patch("movie_review_studio.app.analyze", side_effect=AssertionError("Unexpected rescan")):
-                            studio.local_review_button.click()
+                            studio.export_button.click()
                         self.assertEqual(studio.visual, before)
                         self.assertIs(studio.analysis, scan)
                         self.assertEqual(tuple(studio.clips), clips)
@@ -227,8 +221,8 @@ class ProductionExportTests(TestCase):
                     import json
                     diagnostics = json.loads(out.with_suffix(".export-diagnostics.json").read_text())
                     self.assertEqual(len(diagnostics["decoded_image_checks"]), len(studio.image_slots))
-                    self.assertEqual(diagnostics["export_mode"], "Local Review Export")
-                    self.assertIn("private review only", diagnostics["publication_notice"])
+                    self.assertIn("documentation unresolved", diagnostics["publication_notice"])
+                    self.assertEqual(diagnostics["encoding"]["quality"], "High Quality")
                     self.assertTrue(diagnostics["footage_source_fragments_checked"])
                     self.assertEqual(diagnostics["video_audio_delta_seconds"], 0)
                     self.assertTrue(diagnostics["film_overlay"]["matched_pixels"])

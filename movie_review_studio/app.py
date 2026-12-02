@@ -32,11 +32,17 @@ from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
                     timeline_entries, timeline_validation_report, validate)
 from .motion import FilmGraphic, font_families, picture_insets
-from .render import Mix, dimensions, render, render_selection
+from .render import DEFAULT_QUALITY, QUALITY, Mix, dimensions, render, render_selection
 from .smart import AudioEvidence, LocalWhisper, assemble, audio_evidence, suggest_highlights
 from .voice_manager import VoiceManager
 
-LOCAL_REVIEW_NOTICE = "For private review only. Publication rights have not been verified."
+def publication_note(config, music):
+    pending = [name for name in ("movie", "music") if (name == "movie" or music)
+               and (config.get(f"{name}_rights") not in editorial.APPROVED
+                    or not config.get(f"{name}_note", "").strip())]
+    if pending:
+        return f"Publication readiness — documentation unresolved for {' and '.join(pending)}."
+    return "Publication readiness — documentation recorded. Rendering does not establish publication clearance."
 
 
 class JobSignals(QObject):
@@ -1339,6 +1345,7 @@ class Studio(QMainWindow):
                     logging.warning("The completed review was retained after a text model unload error.", exc_info=True)
             settings = dict(self.cinema_settings, omit_auto_audio=not include_highlights)
             clips = self.recover_opening(clips, analysis, settings, min_gap, progress)
+            clips = self.screen_picture(self.movie, analysis, clips, min_gap, progress)
             clips = adaptive.native_audio(clips, settings, self.movie.has_audio, self.movie.fps, min_gap)
             clips = self.editorial_order(clips, self.movie, analysis, min_gap, script)
             return analysis, audio, clips, script, failed_observations, dialogue_status
@@ -1737,14 +1744,18 @@ class Studio(QMainWindow):
         layout.addWidget(self.button("Open previous audio allocation report…", self.open_audio_allocation))
         layout.addWidget(self.button("Open export diagnostics…", self.open_export_diagnostics))
         layout.addWidget(self.button("Open current execution diagnostic…", self.open_session_report))
-        self.export_button = self.button("Publication Export…", self.export)
+        settings = QFormLayout()
+        self.export_quality = QComboBox()
+        self.export_quality.addItems(QUALITY)
+        self.export_quality.setCurrentText(DEFAULT_QUALITY)
+        settings.addRow("Export quality", self.export_quality)
+        layout.addLayout(settings)
+        self.export_button = self.button("Export MP4", self.export)
         self.export_button.setObjectName("primary")
         layout.addWidget(self.export_button)
-        self.local_review_button = self.button("Local Review Export", lambda: self.export(publication=False))
-        layout.addWidget(self.local_review_button)
-        local_notice = QLabel(LOCAL_REVIEW_NOTICE)
-        local_notice.setWordWrap(True)
-        layout.addWidget(local_notice)
+        self.publication_status = QLabel()
+        self.publication_status.setWordWrap(True)
+        layout.addWidget(self.publication_status)
         layout.addWidget(self.button("Check exported video…", self.check_recap_export))
         layout.addWidget(self.button("Play assembly", lambda: self.preview(self.clips, assembly=True)))
         layout.addStretch(1)
@@ -2133,6 +2144,7 @@ class Studio(QMainWindow):
                     picture, matching = imported_narration.rank_picture(
                         movie, analysis, picture, cues, schedule, self.cache, model, gap, progress)
                     notices.append(matching)
+                picture = self.screen_picture(movie, analysis, picture, gap, progress)
                 self.record_session(stage="narration synchronized", narration_samples=recording.frames,
                                     planned_samples=length, frames=sum(clip.frames for clip in picture),
                                     cue_count=len(cues), schedule=schedule,
@@ -2358,6 +2370,17 @@ class Studio(QMainWindow):
         return recover_opening(self.movie, analysis, clips, gap, progress,
                                nonlinear=self.visual.get("enabled", False), record=self.record_session)
 
+    def screen_picture(self, movie, analysis, clips, gap, progress):
+        from .export_footage import repair
+
+        if has_picture_gap(clips):
+            return clips
+        report = {}
+        picture = repair(replace(movie, offset=analysis.offset), analysis, clips, self.cache, gap, report,
+                         progress, nonlinear=self.visual.get("enabled", False))
+        self.record_session(stage="source footage screening", **report)
+        return picture
+
     def native_reserve(self):
         config = self.cinema_settings
         return (sum((15 if role == "Opening" and config.get("production") else config[role.lower()])
@@ -2419,6 +2442,7 @@ class Studio(QMainWindow):
                                  nonlinear=self.visual.get("enabled", False))
             validate(clips, self.movie.fps, analysis.frames, has_audio=self.movie.has_audio, min_gap=min_gap)
             clips = self.recover_opening(clips, analysis, self.cinema_settings, min_gap, progress)
+            clips = self.screen_picture(self.movie, analysis, clips, min_gap, progress)
             clips = adaptive.native_audio(clips, self.cinema_settings, self.movie.has_audio, self.movie.fps, min_gap)
             return analysis, evidence, self.editorial_order(clips, self.movie, analysis, min_gap)
 
@@ -3320,7 +3344,7 @@ class Studio(QMainWindow):
             self.final_summary.setText(self.final_summary.text() + f"\n{gaps} unresolved picture gaps.")
         ready_to_export = bool(self.clips) and not gaps and not conflicts
         self.export_button.setEnabled(ready_to_export)
-        self.local_review_button.setEnabled(ready_to_export)
+        self.publication_status.setText(publication_note(self.visual, self.music))
         self.total_label.setText(f"{self.total_label.text()} · {conflicts} visual violations")
 
     def save_project(self):
@@ -3571,7 +3595,7 @@ class Studio(QMainWindow):
         if destination.resolve() in {item.resolve() for item in protected if item}:
             raise ValueError("Choose a different output path from the imported media.")
 
-    def export(self, *, publication=True):
+    def export(self):
         self.require_movie(True)
         self.check(self.clips, final=True)
         self.check_managed_narration(final=True)
@@ -3581,9 +3605,9 @@ class Studio(QMainWindow):
         if missing and missing != self.cinema_settings.get("accepted_omissions"):
             details = ", ".join(f"{role} {present}/{wanted}" for role, (wanted, present) in missing.items())
             raise ValueError(f"Enabled original audio is missing ({details}). Run Merge & Synchronize or update Original audio settings.")
-        mode = "Publication Export" if publication else "Local Review Export"
-        name = "Movie Review.mp4" if publication else "Movie Review - Private Review.mp4"
-        path, _ = QFileDialog.getSaveFileName(self, mode, name, "MP4 video (*.mp4)")
+        quality = self.export_quality.currentText()
+        note = publication_note(self.visual, self.music)
+        path, _ = QFileDialog.getSaveFileName(self, "Export MP4", "Movie Review.mp4", "MP4 video (*.mp4)")
         if not path:
             return
         destination = Path(path)
@@ -3593,18 +3617,14 @@ class Studio(QMainWindow):
         self.check_output_path(destination)
         self.check_output_path(report_path)
         report = self.validation_report()
-        report["export_mode"] = mode
-        if not publication:
-            report["publication_notice"] = LOCAL_REVIEW_NOTICE
+        report["publication_notice"] = note
         min_gap = report["minimum_source_gap_seconds"]
         self.player.stop()
         self.export_diagnostics = destination.with_suffix(".export-diagnostics.json")
         self.check_output_path(self.export_diagnostics)
 
         def work(progress):
-            details = {"stage": "Validating timeline", "output": str(destination), "export_mode": mode}
-            if not publication:
-                details["publication_notice"] = LOCAL_REVIEW_NOTICE
+            details = {"stage": "Validating timeline", "output": str(destination), "publication_notice": note}
             try:
                 output = render(self.movie, self.analysis, self.clips, self.voice, self.music, self.cache, progress,
                             destination=destination, mix=self.mix, min_gap=min_gap,
@@ -3613,7 +3633,7 @@ class Studio(QMainWindow):
                             branding=self.branding, card=self.film_card, narration_offset=self.film_narration_offset(),
                             isolated_native=self.cinema_settings.get("extended", False), diagnostics=details,
                             visual=self.visual, sections=self.script, timed_images=self.image_timing(),
-                            publication=publication)
+                            quality=quality)
             except (OSError, RuntimeError, ValueError) as error:
                 details.update(passed=False, error=str(error), ffmpeg_details=getattr(error, "media_details", ""))
                 atomic_json(self.export_diagnostics, details)
@@ -3627,10 +3647,7 @@ class Studio(QMainWindow):
         def exported(output):
             self.export_validation_status = "Passed"
             self.refresh()
-            message = f"{output}\n{report_path}"
-            if not publication:
-                message += "\n\n" + LOCAL_REVIEW_NOTICE
-            QMessageBox.information(self, f"{mode} complete", message)
+            QMessageBox.information(self, "MP4 export complete", f"{output}\n{report_path}\n\n{note}")
 
         def failed(message):
             if message:

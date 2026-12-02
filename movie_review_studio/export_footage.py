@@ -1,6 +1,7 @@
 """Verify the exact source frames used by the renderer, including saved edits."""
 from dataclasses import replace
 from fractions import Fraction
+import json
 from functools import lru_cache
 
 import cv2
@@ -8,7 +9,7 @@ import numpy as np
 
 from . import footage
 from .analysis import source_fragment
-from .media import ffmpeg, video_seek
+from .media import ffmpeg, identity, video_seek
 from .model import overlaps, validate, video_segments
 
 
@@ -53,11 +54,13 @@ def inspect_fragment(movie, clip, source_frames, measurements=None):
     return None if category == "CLEAN_MOVIE_SCENE" else category
 
 
-def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, nonlinear=False):
+def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, nonlinear=False, forced=None):
     result = list(clips)
     screened = {}
     rejected = getattr(analysis, "rejected", ())
     repairs = diagnostics.setdefault("footage_repairs", [])
+    source_key = identity(movie.path)
+    forced = forced or {}
 
     def check(clip):
         key = clip.start, clip.end
@@ -65,8 +68,24 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
             recorded = next((row["classification"] for row in rejected
                              if clip.start < row["end"] and row["start"] < clip.end
                              and row["classification"] != "OUTSIDE_SOURCE_RANGE"), None)
-            screened[key] = (recorded or ("PRODUCTION_LOGO" if clip.production_card else
-                                         inspect_fragment(movie, clip, analysis.frames)))
+            decoded = next((reason for (start, end), reason in forced.items()
+                            if clip.start < end and start < clip.end), None)
+            known = decoded or recorded or ("PRODUCTION_LOGO" if clip.production_card else None)
+            if known:
+                screened[key] = known
+            else:
+                saved = cache / f"footage-v2-{source_key}-{clip.start}-{clip.end}.json"
+                if saved.is_file():
+                    try:
+                        screened[key] = json.loads(saved.read_text(encoding="ascii"))
+                    except (OSError, ValueError):
+                        screened[key] = inspect_fragment(movie, clip, analysis.frames)
+                else:
+                    from .analysis import atomic_json
+                    measured = inspect_fragment(movie, clip, analysis.frames)
+                    screened[key] = measured
+                    # A validated result can be reused with any editorial workflow.
+                    atomic_json(saved, measured)
         return screened[key]
 
     for i, edit in enumerate(result):
@@ -110,6 +129,44 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
     return result
 
 
+class DecodedFootageError(ValueError):
+    def __init__(self, frame, reason, message):
+        self.frame, self.reason = frame, reason
+        super().__init__(message)
+
+
+def decoded_source_checks(path, clock, intervals, diagnostics):
+    """Sample physical movie intervals from the encoded video, outside authored overlays."""
+    size = 160, 90
+    step = max(1, round(clock.fps / 5))
+    count = 0
+    for first in range(0, len(intervals), 18):
+        batch = intervals[first:first + 18]
+        base = batch[0][0]
+        groups = [list(range(start - base, end - base, step)) for start, end, _ in batch]
+        samples = sorted({frame for group in groups for frame in group})
+        filters = f"trim=end_frame={samples[-1] + 1},select='" + "+".join(f"eq(n,{n})" for n in samples) + "'"
+        raw = ffmpeg("-ss", str(max(0.0, float(Fraction(2 * base - 1, 2) / clock.fps))),
+                     "-i", str(path), "-map", "0:v:0", "-an", "-vf", filters + ",scale=160:90",
+                     "-frames:v", str(len(samples)), "-fps_mode", "passthrough", "-pix_fmt", "bgr24",
+                     "-threads", "1", "-f", "rawvideo", "pipe:1", binary=True)
+        expected = len(samples) * size[0] * size[1] * 3
+        if len(raw) != expected:
+            raise ValueError("Could not verify every scheduled sample in the decoded MP4.")
+        frames = dict(zip(samples, np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0], 3)))
+        for group, (start, end, _) in zip(groups, batch):
+            data = [frames[n] for n in group]
+            left, top, right, bottom = footage.active_picture(data)
+            evidence = [footage.observe(cv2.resize(frame[top:bottom, left:right], (320, 180))) for frame in data]
+            # Require repeated structural evidence on movie picture. Single black frames
+            # and transitions are handled separately by the full-frame FFmpeg pass.
+            if len(evidence) >= 2 and sum(frame.empty_matte_ink for frame in evidence) * 2 >= len(evidence):
+                raise DecodedFootageError(start, "TITLE_CARD",
+                    f"Decoded MP4 contains text-only movie footage at {float(start / clock.fps):.3f} seconds.")
+            count += len(evidence)
+    diagnostics["decoded_source_samples"] = count
+
+
 def verify_black(path, clock, fade_ending, diagnostics):
     ranges = footage.decoded_black(path, clock.fps, clock.frames)
     brand_end = clock.brand_start + clock.brand_frames
@@ -125,8 +182,9 @@ def verify_black(path, clock, fade_ending, diagnostics):
     unwanted = [row for row in rows if row["kind"] == "unwanted"]
     if unwanted:
         first = unwanted[0]
-        raise ValueError(f"Decoded export contains {len(unwanted)} unexpected black interval(s). "
-                         f"The first starts at {float(first['start_frame']/clock.fps):.3f} seconds.")
+        raise DecodedFootageError(first["start_frame"], "BLACK_FRAME",
+                                  f"Decoded export contains {len(unwanted)} unexpected black interval(s). "
+                                  f"The first starts at {float(first['start_frame']/clock.fps):.3f} seconds.")
 
 
 def recover_opening(movie, analysis, clips, min_gap, progress, *, nonlinear=False, record=lambda **_: None):

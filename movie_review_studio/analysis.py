@@ -143,9 +143,12 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             face_count = len(faces.detectMultiScale(gray, 1.18, 4, minSize=(25, 25))) if faces is not None and not faces.empty() else 0
             boundary = start < count * .12
             tail = start >= count * .78
-            likely_card = sum(sample.flat and sample.central_text for sample in samples) * 2 >= len(samples)
+            left, top, right, bottom = footage.active_picture(samples)
+            observations = [footage.observe(cv2.resize(sample[top:bottom, left:right], (320, 180)))
+                            for sample in samples]
+            likely_card = sum(sample.flat and sample.central_text for sample in observations) * 2 >= len(observations)
             text = footage.recognize(first_frame) if likely_card and not face_count else ""
-            category, reason = footage.classify(samples, boundary=boundary, tail=tail,
+            category, reason = footage.classify(observations, boundary=boundary, tail=tail,
                                                 has_faces=face_count > 0, readable_text=text)
             if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count:
                 category, reason = "UNCERTAIN", "Insufficient picture detail across the candidate"
@@ -194,7 +197,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
                         previous, quality, _, unusable, credits = measure(frame, previous)
                         metrics.append((quality, unusable, credits))
                     if (index - start) % max(1, round(media.fps / 4)) == 0:
-                        samples.append(footage.observe(frame))
+                        samples.append(frame.copy())
                 index += 1
                 if index % 240 == 0:
                     progress(f"Analyzing movie shots… {min(100, index * 100 // count)}%")

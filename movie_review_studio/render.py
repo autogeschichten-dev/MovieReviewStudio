@@ -15,7 +15,31 @@ from .model import DEFAULT_SOURCE_GAP, Clip, MAX_CLIP_SECONDS, timeline_entries,
 from .model import has_picture_gap
 from .render_clock import RATE, RenderClock, sample_at, verify_output
 
-VERSION = "render-8"
+VERSION = "render-9"
+QUALITY = {
+    "Standard": (21, "fast", "p5"),
+    "High Quality": (17, "medium", "p6"),
+    "Maximum Quality": (14, "slow", "p7"),
+}
+DEFAULT_QUALITY = "High Quality"
+MUSIC_TRIM = 10 ** (-2 / 20)
+
+
+def encoding_options(quality, hardware):
+    crf, preset, nvenc = QUALITY[quality]
+    if hardware:
+        return ("-c:v", "h264_nvenc", "-preset", nvenc, "-tune", "hq",
+                "-rc", "vbr", "-cq", str(crf), "-b:v", "0")
+    return ("-c:v", "libx264", "-threads", "3", "-preset", preset, "-crf", str(crf))
+
+
+def nvenc_available(width, height, fps, options):
+    try:
+        ffmpeg("-f", "lavfi", "-i", f"color=s={width}x{height}:r={fps}",
+               "-frames:v", "2", *options, "-pix_fmt", "yuv420p", "-f", "null", "-")
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -26,24 +50,29 @@ class Mix:
 
 
 def dimensions(movie: Media, preview: bool) -> tuple[int, int]:
-    width, height = (640, 360) if preview else (1920, 1080)
+    if not preview:
+        return 1920, 1080
+    width, height = 640, 360
     ratio = Fraction(movie.width, movie.height) * movie.sar
     if ratio > Fraction(width, height):
         return width, max(2, round(width / ratio / 2) * 2)
     return max(2, round(height * ratio / 2) * 2), height
 
 
-def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, fade=False):
+def render_clip(movie: Media, clip: Clip, destination: Path, preview: bool, *, fade=False, lossless=False):
     if not 0 < clip.frames / movie.fps <= MAX_CLIP_SECONDS:
         raise ValueError("Each video segment must be at most 5 seconds.")
     width, height = dimensions(movie, preview)
+    ratio = Fraction(movie.width, movie.height) * movie.sar
+    picture_w = min(width, max(2, round(height * ratio / 2) * 2))
+    picture_h = min(height, max(2, round(width / ratio / 2) * 2))
     fade_frames = min(clip.frames - 1, round(movie.fps))
     fading = f",fade=t=out:s={clip.frames - fade_frames - 1}:n={fade_frames}" if fade and fade_frames else ""
     ffmpeg(*video_seek(movie, clip.start), "-map", "0:v:0", "-an", "-sn", "-dn",
-           "-vf", f"scale={width}:{height}:flags=lanczos,setsar=1,setpts=N*{movie.fps.denominator}/{movie.fps.numerator}/TB{fading}",
+           "-vf", f"scale={picture_w}:{picture_h}:flags=lanczos,setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setpts=N*{movie.fps.denominator}/{movie.fps.numerator}/TB{fading}",
            "-frames:v", str(clip.frames), "-r", str(movie.fps), "-fps_mode", "cfr",
            "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
-           "-crf", "25" if preview else "17", "-pix_fmt", "yuv420p",
+           "-crf", "0" if lossless else "25" if preview else "17", "-pix_fmt", "yuv420p",
            # Independently encoded clips need identical decode/display order at every join.
            "-bf", "0",
            "-video_track_timescale", str(movie.fps.numerator), str(destination))
@@ -97,7 +126,7 @@ def verify_stills(path, samples, graphic, layout, overlay_start, overlay_frames)
     return result
 
 
-def render_still(movie, still, destination, preview):
+def render_still(movie, still, destination, preview, *, lossless=False):
     from PySide6.QtGui import QImage, QImageReader
     from .editorial import subject_anchor
 
@@ -132,7 +161,7 @@ def render_still(movie, still, destination, preview):
                "-video_size", f"{picture.width()}x{picture.height()}", "-framerate", str(movie.fps),
                "-i", str(rgba), "-map", "0:v:0", "-an", "-vf", filters, "-frames:v", str(still.frames),
                "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
-               "-crf", "25" if preview else "17", "-bf", "0",
+               "-crf", "0" if lossless else "25" if preview else "17", "-bf", "0",
                "-video_track_timescale", str(movie.fps.numerator), str(destination))
     finally:
         rgba.unlink(missing_ok=True)
@@ -199,7 +228,7 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
                     args += ["-stream_loop", "-1", "-ss", seconds(Fraction(samples(start) % length, RATE)),
                              "-i", str(path)]
                     filters = (f"[0:a:0]{original},volume={mix.original}[dialogue];"
-                               f"[1:a:0]{limit},{edges},volume={mix.music * .18}[music];"
+                               f"[1:a:0]{limit},{edges},volume={mix.music * MUSIC_TRIM * .18}[music];"
                                "[dialogue][music]amix=inputs=2:normalize=0,alimiter=limit=0.98:level=false:latency=true[mix]")
                     ffmpeg(*args, "-filter_complex", filters, "-map", "[mix]", "-ac", "2", "-ar", str(RATE), str(target))
                 else:
@@ -223,7 +252,7 @@ def audio_track(movie: Media, clips: list[Clip], voice: Path | None, music: Path
                         fade_ins = fade_outs = ""
                     gain = "0.92" if name == "voice" else "0.16"
                     if mix:
-                        gain = mix.voice if name == "voice" else mix.music
+                        gain = mix.voice if name == "voice" else mix.music * MUSIC_TRIM
                         if name == "music":
                             narration_samples = min(count, max(0, inputs.get("voice", (None, 0))[1] - bed_cursor))
                             if narration_samples:
@@ -277,18 +306,18 @@ def render_selection(movie: Media, analysis: Analysis, clips: list[Clip], row: i
     return destination
 
 
-def render_branding(movie, path, frames, preview, destination):
+def render_branding(movie, path, frames, preview, destination, *, lossless=False):
     from .media import inspect
     width, height = dimensions(movie, preview)
     stem = inspect(path)
     lead = max(0, round(stem.offset * movie.fps))
     vf = (f"setpts=PTS-STARTPTS,fps={movie.fps}:round=up:eof_action=pass,scale='max(2,trunc(min({width},{height}*dar)/2)*2)':"
-          f"'max(2,trunc(min({height},{width}/dar)/2)*2)',setsar=1,"
+          f"'max(2,trunc(min({height},{width}/dar)/2)*2)':flags=lanczos,setsar=1,"
           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=start={lead}:stop={frames},"
           f"setpts=N*{movie.fps.denominator}/{movie.fps.numerator}/TB")
     ffmpeg("-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(frames),
            "-r", str(movie.fps), "-fps_mode", "cfr", "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
-           "-crf", "25" if preview else "17", "-pix_fmt", "yuv420p", "-bf", "0",
+           "-crf", "0" if lossless else "25" if preview else "17", "-pix_fmt", "yuv420p", "-bf", "0",
            "-video_track_timescale", str(movie.fps.numerator), str(destination))
     count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                     "stream=nb_frames", "-of", "csv=p=0", str(destination)]).strip()
@@ -320,7 +349,7 @@ def insert_branding_audio(clock, audio, path, enabled, folder):
     return output
 
 
-def apply_film_card(movie, video, card, start, frames, preview, folder, output, *, graphic=None):
+def apply_film_card(movie, video, card, start, frames, preview, folder, output, *, graphic=None, encoder=None):
     from PySide6.QtGui import QImage
     from .overlay_verify import graphic_for
     from .media import Cancelled, cancellation
@@ -358,7 +387,7 @@ def apply_film_card(movie, video, card, start, frames, preview, folder, output, 
     ffmpeg("-reinit_filter", "0", "-i", str(video), "-f", "rawvideo", "-pixel_format", "rgba",
            "-video_size", f"{graphic.w}x{graphic.h}", "-framerate", str(movie.fps), "-i", str(rgba),
            "-filter_complex", filters, "-map", "[v]", "-map", "0:a:0", "-c:a", "copy",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "3", "-preset", "fast", "-crf", "17",
+           *(encoder or encoding_options(DEFAULT_QUALITY, False)), "-pix_fmt", "yuv420p",
            "-r", str(movie.fps), "-fps_mode", "cfr", "-bf", "0", "-enc_time_base", clock,
            "-video_track_timescale", str(movie.fps.numerator), "-movie_timescale", str(RATE),
            "-movflags", "+faststart", str(output))
@@ -368,9 +397,12 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
            music: Path | None, cache: Path, progress, *, destination: Path | None = None, mix: Mix | None = None,
            min_gap=DEFAULT_SOURCE_GAP, managed_voice=False, fitted_duration=False, fade_ending=False, narration_samples=None,
            branding=None, card=None, isolated_native=False, narration_offset=0, diagnostics=None, overlay_test=False,
-           visual=None, sections=(), timed_images=(), publication=True) -> Path:
+           visual=None, sections=(), timed_images=(), quality=DEFAULT_QUALITY, _forced=None) -> Path:
     preview = destination is None
     preview_quality = preview or overlay_test
+    full_quality = not preview_quality
+    if quality not in QUALITY:
+        raise ValueError("Select a supported export quality preset.")
     if has_picture_gap(clips):
         raise ValueError("Fill unresolved picture gaps before rendering.")
     validate(clips, movie.fps, analysis.frames, final=not preview and not overlay_test and (narration_samples is not None or not fitted_duration), has_audio=movie.has_audio,
@@ -386,15 +418,12 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     def stage(message):
         diagnostics["stage"] = message
         progress(message)
-    from .editorial import plan, region, require_publication_rights, REGIONS
+    from .editorial import plan, region, REGIONS
     if visual and visual.get("enabled") and not preview and not overlay_test:
         if not voice:
             raise ValueError("Import the complete narration before exporting a non-linear film essay.")
         if any(clip.highlight for clip in clips):
             raise ValueError("Replace legacy audio passages with native original audio on the matching movie clips.")
-    if publication and not preview and not overlay_test and visual and visual.get("enabled"):
-        stage("Checking publication rights documentation…")
-        require_publication_rights(visual)
     stills, stats = plan(clips, movie.fps, branding, visual or {}, sections, min_gap,
                          film=card, timed=timed_images)
     if visual and visual.get("enabled"):
@@ -416,7 +445,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     if not preview:
         stage("Validating selected source footage…")
         clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
-                                     nonlinear=bool(visual and visual.get("enabled")))
+                                     nonlinear=bool(visual and visual.get("enabled")), forced=_forced)
         if visual and visual.get("enabled"):
             from .model import adjacent_conflict
             entries = timeline_entries(clips, movie.fps)
@@ -450,6 +479,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         raise ValueError("Export to a different file from the imported media.")
     if preview and destination.is_file():
         return destination
+    retry = None
     with tempfile.TemporaryDirectory(prefix=".mrs-", dir=destination.parent) as temporary:
         folder = Path(temporary)
         if overlay_frames and not preview and not overlay_test:
@@ -472,6 +502,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         previous_us = 0
         brand_added = 0
         image_samples = []
+        movie_intervals = []
         still_slots = {still.row + 1: still for still in stills}
         still_covered = {row for still in stills for row in range(still.row + 2, still.row + still.count + 1)}
         for index, entry in enumerate(entries, 1):
@@ -479,7 +510,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                 continue
             if brand_frames and entry.position == brand_start:
                 stage("Preparing branding intro…")
-                render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4")
+                render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4", lossless=full_quality)
                 brand_added = brand_frames
                 end_us = round((entry.position + brand_added) * 1_000_000 / movie.fps)
                 listing.extend(("file 'branding.mp4'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
@@ -493,12 +524,15 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             still = still_slots.get(index)
             if still:
                 stage(f"Animating image · {still.section}")
-                render_still(movie, still, part, preview_quality)
+                render_still(movie, still, part, preview_quality, lossless=full_quality)
                 image_samples.append((still, part))
-            elif preview and cached.is_file():
-                shutil.copyfile(cached, part)
             else:
-                render_clip(movie, clip, part, preview_quality, fade=fade)
+                begin = entry.position + brand_added
+                movie_intervals.append((begin, begin + clip.frames, entry.edit_index))
+            if not still and preview and cached.is_file():
+                shutil.copyfile(cached, part)
+            elif not still:
+                render_clip(movie, clip, part, preview_quality, fade=fade, lossless=full_quality)
                 if preview:
                     pending = folder / "chunk.mp4"
                     shutil.copyfile(part, pending)
@@ -507,7 +541,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             listing.extend((f"file '{name}'", f"duration {seconds(Fraction(end_us - previous_us, 1_000_000))}"))
             previous_us = end_us
         if brand_frames and not brand_added:
-            render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4")
+            render_branding(movie, brand_path, brand_frames, preview_quality, folder / "branding.mp4", lossless=full_quality)
             listing.extend(("file 'branding.mp4'", f"duration {seconds(brand_frames / movie.fps)}"))
         concat = folder / "clips.ffconcat"
         concat.write_text("\n".join(listing) + "\n", encoding="ascii")
@@ -523,7 +557,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         intermediate = folder / "result.mp4"
         ffmpeg("-f", "concat", "-safe", "1", "-i", str(concat), "-i", str(audio),
                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-bsf:v", clock.packet_clock,
-               "-c:a", "aac", "-b:a", "256k", "-movie_timescale", str(RATE),
+               "-c:a", "aac", "-b:a", "320k" if full_quality else "256k", "-movie_timescale", str(RATE),
                "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(intermediate))
         if not preview:
             count = invoke(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -531,15 +565,41 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             diagnostics["assembled_video_frames"] = count
             if count != str(clock.frames):
                 raise RuntimeError(f"Video assembly contains {count} frames; expected {clock.frames}.")
-        if overlay_frames:
-            stage("Animating the film information graphic…")
-            output = folder / "film-info.mp4"
-            apply_film_card(movie, intermediate, card, overlay_start, overlay_frames, preview_quality, folder, output,
-                            graphic=graphic)
-            from .overlay_verify import verify_composited
-            diagnostics["film_overlay"].update(verify_composited(
-                intermediate, output, dimensions(movie, preview_quality), movie.fps,
-                overlay_start, overlay_frames, graphic))
+        if full_quality or overlay_frames:
+            output = folder / "encoded.mp4"
+            stage("Encoding the final MP4…" if full_quality else "Animating the film information graphic…")
+            cpu = encoding_options(quality, False)
+            gpu = encoding_options(quality, True)
+            layout = dimensions(movie, preview_quality)
+            hardware = full_quality and nvenc_available(*layout, movie.fps, gpu)
+
+            def encode(encoder):
+                if overlay_frames:
+                    apply_film_card(movie, intermediate, card, overlay_start, overlay_frames,
+                                    preview_quality, folder, output, graphic=graphic, encoder=encoder)
+                else:
+                    ffmpeg("-i", str(intermediate), "-map", "0:v:0", "-map", "0:a:0",
+                           *encoder, "-pix_fmt", "yuv420p", "-bf", "0", "-c:a", "copy",
+                           "-fps_mode", "passthrough", "-video_track_timescale", str(movie.fps.numerator),
+                           "-movie_timescale", str(RATE), "-movflags", "+faststart", str(output))
+
+            encoder = gpu if hardware else cpu
+            try:
+                encode(encoder)
+            except (RuntimeError, OSError):
+                if not hardware:
+                    raise
+                stage("NVIDIA encoding failed; switching to libx264…")
+                encoder = cpu
+                encode(encoder)
+            if full_quality:
+                diagnostics["encoding"] = dict(quality=quality, video_args=list(encoder), width=layout[0],
+                                               height=layout[1], audio="AAC stereo, 48000 Hz, 320 kbps",
+                                               music_trim_db=-2, faststart=True)
+            if overlay_frames:
+                from .overlay_verify import verify_composited
+                diagnostics["film_overlay"].update(verify_composited(
+                    intermediate, output, layout, movie.fps, overlay_start, overlay_frames, graphic))
             intermediate = output
         if identities != [identity(path) if path else None for path in assets]:
             raise ValueError("An imported file changed during rendering. Import the media again.")
@@ -556,7 +616,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                 stage("Remuxing the verified picture with the original PCM mix…")
                 output = folder / "corrected-audio.mp4"
                 ffmpeg("-i", str(intermediate), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
-                       "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movie_timescale", str(RATE),
+                       "-c:v", "copy", "-c:a", "aac", "-b:a", "320k" if full_quality else "256k", "-movie_timescale", str(RATE),
                        "-video_track_timescale", str(movie.fps.numerator), "-movflags", "+faststart", str(output))
                 intermediate = output
                 verify_output(intermediate, clock, diagnostics)
@@ -565,9 +625,33 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
             diagnostics["decoded_image_checks"] = verify_stills(
                 intermediate, image_samples, graphic, dimensions(movie, preview_quality), overlay_start, overlay_frames)
         if not preview:
-            stage("Scanning the decoded MP4 for black footage…")
-            export_footage.verify_black(intermediate, clock,
-                                        fade_ending and clips[-1].role == "Ending", diagnostics)
-        stage("Finishing output…")
-        intermediate.replace(destination)
-    return destination
+            stage("Scanning the decoded MP4 for unwanted source footage…")
+            try:
+                export_footage.verify_black(intermediate, clock, fade_ending and clips[-1].role == "Ending", diagnostics)
+                if full_quality:
+                    plain = []
+                    for start, end, index in movie_intervals:
+                        if overlay_frames and start < overlay_start + overlay_frames and overlay_start < end:
+                            plain.extend((a, b, index) for a, b in
+                                         ((start, overlay_start), (overlay_start + overlay_frames, end)) if a < b)
+                        else:
+                            plain.append((start, end, index))
+                    export_footage.decoded_source_checks(intermediate, clock, plain, diagnostics)
+            except export_footage.DecodedFootageError as error:
+                index = next((index for start, end, index in movie_intervals if start <= error.frame < end), None)
+                if index is None or _forced is not None or not full_quality:
+                    raise
+                clip = clips[index]
+                diagnostics["decoded_source_retry"] = dict(frame=error.frame, classification=error.reason,
+                                                         clip=index + 1, rejected_source_frames=[clip.start, clip.end])
+                retry = {(clip.start, clip.end): error.reason}
+        if retry is None:
+            stage("Finishing output…")
+            intermediate.replace(destination)
+            return destination
+    progress("Replacing rejected decoded source footage and retrying the export once…")
+    return render(movie, analysis, clips, voice, music, cache, progress, destination=destination, mix=mix,
+                  min_gap=min_gap, managed_voice=managed_voice, fitted_duration=fitted_duration,
+                  fade_ending=fade_ending, narration_samples=narration_samples, branding=branding, card=card,
+                  isolated_native=isolated_native, narration_offset=narration_offset, diagnostics=diagnostics,
+                  visual=visual, sections=sections, timed_images=timed_images, quality=quality, _forced=retry)

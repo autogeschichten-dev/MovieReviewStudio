@@ -67,7 +67,7 @@ def open_visual_editor(studio, *, research_now=False):
         form.addRow(f"{name.title()} rights", field)
         form.addRow("Documentation", note)
         rights[name] = field, note
-    warning = QLabel("Movie rights are unresolved. Private planning is available. Publication export requires documentation.")
+    warning = QLabel("Movie rights are unresolved. MP4 export is available. Verify publication rights separately.")
     warning.setWordWrap(True)
     movie_rights = rights["movie"][0]
     movie_rights.currentTextChanged.connect(lambda value: warning.setVisible(value not in editorial.APPROVED))

@@ -17,10 +17,10 @@ permissions:
   contents: read
 
 env:
-  ZIP_NAME: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' && 'MovieReviewStudio-V3.9.6-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' && 'MovieReviewStudio-V3.9.5-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' && 'MovieReviewStudio-V3.9.4-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' && 'MovieReviewStudio-V3.9.3-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' && 'MovieReviewStudio-V3.9.2-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' && 'MovieReviewStudio-V3.9.1-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' && 'MovieReviewStudio-V3.9.0-Windows.zip' || 'MovieReviewStudio-Windows-x64.zip' }}
+  ZIP_NAME: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.7' && 'MovieReviewStudio-V3.9.7-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' && 'MovieReviewStudio-V3.9.6-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' && 'MovieReviewStudio-V3.9.5-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' && 'MovieReviewStudio-V3.9.4-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' && 'MovieReviewStudio-V3.9.3-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' && 'MovieReviewStudio-V3.9.2-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' && 'MovieReviewStudio-V3.9.1-Windows.zip' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' && 'MovieReviewStudio-V3.9.0-Windows.zip' || 'MovieReviewStudio-Windows-x64.zip' }}
   RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
-  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
+  REUSE_WINDOWS_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.7' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (inputs.release_tag || github.ref_name) != 'stage3-windows-v3.4.10' && (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.0.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.1.') || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.'))) }}
+  REUSE_LAME_MEDIA: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.7' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.6' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.5-editor' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.4' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.3' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.2' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.1-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.9.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.8.0-win64' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.1-hotfix' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.7.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.6.0' || (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.5.0' || (startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.3.') || startsWith(inputs.release_tag || github.ref_name, 'stage3-windows-v3.4.')) }}
 
 jobs:
   build:
@@ -73,7 +73,7 @@ jobs:
             $tag = 'stage3-windows-v3.2.1'
             $checksum = '3bf1a7dd79228ba7288f60a108a79a80e83b5745ec197055fca11843b152cb72'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             $tag = 'stage3-windows-v3.4.10'
             $checksum = '4ac7a62fac68e6e45021bc51836258a21384305a54bcc43b4359f72baf84e64f'
           }
@@ -94,7 +94,7 @@ jobs:
           python -m pip check
 
       - name: Verify real CPU narration transcription and prepare the offline model
-        if: env.RELEASE_TAG == 'stage3-windows-v3.9.4' || env.RELEASE_TAG == 'stage3-windows-v3.9.5-editor' || env.RELEASE_TAG == 'stage3-windows-v3.9.6'
+        if: env.RELEASE_TAG == 'stage3-windows-v3.9.4' || env.RELEASE_TAG == 'stage3-windows-v3.9.5-editor' || env.RELEASE_TAG == 'stage3-windows-v3.9.6' || env.RELEASE_TAG == 'stage3-windows-v3.9.7'
         timeout-minutes: 8
         run: |
           python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base.en', local_dir='build/narration-model', allow_patterns=['config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt'])"
@@ -115,7 +115,7 @@ jobs:
             Write-Host "::error title=CPU speech check::$details"
             exit $result
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             $guiLog = Join-Path $env:RUNNER_TEMP 'visual-editor-check.log'
             cmd /c "python -m unittest discover -s tests -p test_visual_editor.py -v > `"$guiLog`" 2>&1"
             $result = $LASTEXITCODE
@@ -145,7 +145,7 @@ jobs:
               throw 'The Windows FFmpeg build is missing the MP3 encoder.'
             }
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.4.10', 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7' -and !(ffmpeg -hide_banner -encoders | Select-String '\bh264_nvenc\b')) {
             throw 'The bundled FFmpeg build is missing the NVIDIA encoder.'
           }
           function Invoke-RegressionTests([string]$pattern) {
@@ -165,17 +165,18 @@ jobs:
               exit $result
             }
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.5.0', 'stage3-windows-v3.6.0', 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             Invoke-RegressionTests 'test_production.py'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') { $env:MRS_LONG_RENDER = '1' }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.7.0', 'stage3-windows-v3.7.1-hotfix', 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') { $env:MRS_LONG_RENDER = '1' }
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.8.0-win64', 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             Invoke-RegressionTests 'test_editorial.py'
             Invoke-RegressionTests 'test_media.py'
-            if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') { Invoke-RegressionTests 'test_image_research.py' }
+            if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.0', 'stage3-windows-v3.9.1-win64', 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') { Invoke-RegressionTests 'test_image_research.py' }
             $env:MRS_LONG_EDITORIAL = '1'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') { Invoke-RegressionTests 'test_master_stability.py' }
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.2', 'stage3-windows-v3.9.3', 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') { Invoke-RegressionTests 'test_master_stability.py' }
+          if ($env:RELEASE_TAG -eq 'stage3-windows-v3.9.7') { Invoke-RegressionTests 'test_export_guard.py' }
           Invoke-RegressionTests 'test*.py'
 
       - name: Smoke test the dependency-installing Windows launcher
@@ -191,7 +192,7 @@ jobs:
       - name: Build and zip the portable application
         run: |
           $speech = @()
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             $speech += @('--collect-all', 'faster_whisper', '--collect-all', 'ctranslate2',
                          '--collect-all', 'onnxruntime', '--collect-all', 'av',
                          '--collect-all', 'tokenizers', '--recursive-copy-metadata', 'faster-whisper')
@@ -237,7 +238,7 @@ jobs:
           if ($env:RELEASE_TAG -like 'stage3-*' -and !(Test-Path (Join-Path $app RUN_AI_DIAGNOSTIC.bat))) {
             throw 'The ZIP is missing RUN_AI_DIAGNOSTIC.bat.'
           }
-          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6') {
+          if ($env:RELEASE_TAG -in 'stage3-windows-v3.9.4', 'stage3-windows-v3.9.5-editor', 'stage3-windows-v3.9.6', 'stage3-windows-v3.9.7') {
             $env:MRS_SPEECH_SMOKE_AUDIO = Join-Path $smoke speech.wav
             Add-Type -AssemblyName System.Speech
             $speech = New-Object System.Speech.Synthesis.SpeechSynthesizer
@@ -336,6 +337,8 @@ jobs:
             title="Movie Review Studio V3.9.5 — Visual Editor Regression Fix"
           elif [[ "$RELEASE_TAG" == "stage3-windows-v3.9.6" ]]; then
             title="Movie Review Studio V3.9.6 — Local Review Export"
+          elif [[ "$RELEASE_TAG" == "stage3-windows-v3.9.7" ]]; then
+            title="Movie Review Studio V3.9.7 — Export Quality and Footage Screening"
           fi
           gh release create "$RELEASE_TAG" "$ZIP_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \

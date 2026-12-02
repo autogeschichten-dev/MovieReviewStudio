@@ -132,11 +132,6 @@ def normalize_rights(asset):
     return dict(asset)
 
 
-def require_publication_rights(config):
-    if config.get("enabled") and config.get("movie_rights") not in APPROVED:
-        raise ValueError("Document permission or a copyright-exception basis for the movie in Visual Editor.")
-
-
 def plan(clips, fps, branding, config, sections, gap, *, film=None, timed=()):
     from .image_research import asset_eligible, relevance
 

@@ -46,7 +46,7 @@ class MediaTests(unittest.TestCase):
                                 "-f", "rawvideo", "-threads", "1", "pipe:1", binary=True)
                 self.assertEqual(len(pixels), 3)
                 self.assertEqual(np.argmax(list(pixels)), channel)
-        self.assertEqual(dimensions(self.media, False), (1620, 1080))
+        self.assertEqual(dimensions(self.media, False), (1920, 1080))
 
     def test_analysis_decodes_entire_movie_and_uses_cache(self):
         movie = self.root / "pattern.mp4"
