@@ -145,7 +145,9 @@ def decoded_source_checks(path, clock, intervals, diagnostics):
         base = batch[0][0]
         groups = [list(range(start - base, end - base, step)) for start, end, _ in batch]
         samples = sorted({frame for group in groups for frame in group})
-        filters = f"trim=end_frame={samples[-1] + 1},select='" + "+".join(f"eq(n,{n})" for n in samples) + "'"
+        gates = [f"between(n,{group[0]},{group[-1]})*not(mod(n-{group[0]},{step}))"
+                 for group in groups]
+        filters = f"trim=end_frame={samples[-1] + 1},select='" + "+".join(gates) + "'"
         raw = ffmpeg("-ss", str(max(0.0, float(Fraction(2 * base - 1, 2) / clock.fps))),
                      "-i", str(path), "-map", "0:v:0", "-an", "-vf", filters + ",scale=160:90",
                      "-frames:v", str(len(samples)), "-fps_mode", "passthrough", "-pix_fmt", "bgr24",
