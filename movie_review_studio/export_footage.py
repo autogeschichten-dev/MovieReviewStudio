@@ -74,7 +74,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
             if known:
                 screened[key] = known
             else:
-                saved = cache / f"footage-v2-{source_key}-{clip.start}-{clip.end}.json"
+                saved = cache / f"footage-v3-{source_key}-{clip.start}-{clip.end}.json"
                 if saved.is_file():
                     try:
                         screened[key] = json.loads(saved.read_text(encoding="ascii"))

@@ -235,13 +235,17 @@ def assemble(candidates, highlights, fps, source_frames, target_seconds, evidenc
             prefer_distinct = False
     if frames < minimum or frames < target - math.ceil(5 * fps):
         if adaptive:
-            from .planning import Shot, longest_route
+            from .planning import PictureCapacityError, Shot, longest_route
             pool = {str(c.start): Shot(str(c.start), c, "", 0, "") for c in candidates
                     if not c.production_card and not any(overlaps(c, h) for h in highlights)}
             route = longest_route(pool, highlights, fps, min_gap)
             capacity = sum(c.frames for c, _ in route)
             if capacity < minimum:
-                raise ValueError(f"Available chronological picture: {float(capacity / fps):.3f} s under source gap, overlap, and visual cut rules.")
+                if not nonlinear:
+                    progress("Chronological picture falls short · searching non-linear cuts")
+                    return assemble(candidates, highlights, fps, source_frames, target_seconds,
+                                    evidence, progress, min_gap=min_gap, adaptive=adaptive, nonlinear=True)
+                raise PictureCapacityError(f"Available chronological picture: {float(capacity / fps):.3f} s under source gap, overlap, and visual cut rules.")
             selected = [c for c, _ in route if c.role not in {"Opening", "Ending"}]
         else:
             raise ValueError('There is insufficient distinct usable footage for the chosen 17–18 minute target and source separation.')

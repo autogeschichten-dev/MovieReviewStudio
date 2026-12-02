@@ -29,10 +29,14 @@ class Analysis:
     candidates: list[Clip]
     shot_starts: tuple[int, ...] = ()
     rejected: tuple[dict, ...] = ()
+    recovered: tuple[int, ...] = ()
+
+    def rejection_counts(self):
+        from collections import Counter
+        return dict(Counter(row["classification"] for row in self.rejected))
 
     def rejection_summary(self):
-        from collections import Counter
-        kinds = Counter(row["classification"] for row in self.rejected)
+        kinds = self.rejection_counts()
         return ", ".join(f"{count} {kind.lower().replace('_', ' ')}" for kind, count in sorted(kinds.items()))
 
 
@@ -150,7 +154,8 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             text = footage.recognize(first_frame) if likely_card and not face_count else ""
             category, reason = footage.classify(observations, boundary=boundary, tail=tail,
                                                 has_faces=face_count > 0, readable_text=text)
-            if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count:
+            if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count and not any(
+                    item.scene_structure for item in observations):
                 category, reason = "UNCERTAIN", "Insufficient picture detail across the candidate"
             if category == "CLEAN_MOVIE_SCENE":
                 candidates.append(make_clip(start, fingerprints, float(quality) + .65 * min(face_count, 2), shot))
@@ -226,6 +231,63 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
     atomic_json(result_path, {"frames": count, "offset": offset, "candidates": [asdict(c) for c in candidates],
                               "shot_starts": shot_starts, "rejected": rejected})
     return Analysis(count, offset, candidates, tuple(shot_starts), tuple(rejected))
+
+
+
+def recover_cached_picture(movie, scan, cache, progress):
+    """Recheck ambiguous cached ranges without rebuilding shot or AI evidence."""
+    from .export_footage import inspect_fragment
+
+    if scan.recovered or not scan.shot_starts:
+        return scan
+    uncertain = {"UNCERTAIN", "TITLE_CARD", "END_CREDITS", "PRODUCTION_LOGO"}
+    old = [row for row in scan.rejected if row["classification"] in uncertain
+           and 0 < row["end"] - row["start"] <= int(5 * movie.fps)]
+    if not old:
+        return scan
+    report = cache / f"picture-recovery-398-{identity(movie.path)}.json"
+    try:
+        saved = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    candidates = list(scan.candidates)
+    retained = list(scan.rejected)
+    restored = []
+    movie = replace(movie, offset=scan.offset)
+    work = sorted(old, key=lambda row: (-(row["end"] - row["start"]), row["start"]))
+    for index, row in enumerate(work, 1):
+        start, end = row["start"], row["end"]
+        if any(start < c.end and c.start < end for c in candidates):
+            continue
+        if any(start < other["end"] and other["start"] < end for other in retained
+               if other is not row and other["classification"] not in uncertain):
+            continue
+        key = f"{start}:{end}"
+        if key not in saved:
+            progress(f"Checking cached picture ranges · {index}/{len(work)}")
+            number = bisect_right(scan.shot_starts, start)
+            if number < len(scan.shot_starts) and end > scan.shot_starts[number]:
+                continue
+            seed = Clip(start, end, 0., (), (), (), shot=number)
+            reason = inspect_fragment(movie, seed, scan.frames)
+            if reason:
+                saved[key] = {"classification": reason}
+            else:
+                try:
+                    clip = fingerprint_highlight(movie, scan, start, end, cache=cache, candidate=seed)
+                except RuntimeError:
+                    saved[key] = {"classification": "DECODE_ERROR"}
+                else:
+                    saved[key] = {"clip": asdict(clip)}
+            atomic_json(report, saved)
+        result = saved[key]
+        if "clip" in result:
+            candidates.append(clip_from_dict(result["clip"]))
+            retained.remove(row)
+            restored.append(start)
+    progress(f"Cached source picture · recovered {len(restored)} usable ranges · {scan.rejection_summary()}")
+    return replace(scan, candidates=sorted(candidates, key=lambda clip: clip.start),
+                   rejected=tuple(retained), recovered=tuple(restored))
 
 
 def observed_face(observation):

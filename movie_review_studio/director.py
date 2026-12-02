@@ -278,7 +278,8 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     expand = observations if callable(observations) else None
     if expand:
         # Match the standalone V3.1.1 Analyze Movie sampling and unchanged observation keys.
-        visual = [c for c in analysis.candidates if not c.production_card]
+        restored = set(getattr(analysis, "recovered", ()))
+        visual = [c for c in analysis.candidates if not c.production_card and c.start not in restored]
         try:
             observations = observations([c for group in chapters(visual, 16) for c in sample_group(group)], progress)
         except (OSError, RuntimeError, ValueError) as error:
@@ -292,14 +293,14 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
                                  custom_parts if mode == "Custom Script" else [], report,
                                  min_gap=min_gap, expand=expand, adaptive=adaptive)
         except planning.GenerationError as error:
-            progress(f"AI planning unavailable · building chronological picture · {error}")
+            progress(f"AI planning unavailable · building validated picture · {error}")
             report = report or cache / "ai-planning-diagnostic.jsonl"
             planning.record(report, stage="deterministic montage", reason=str(error))
             minimum = goal if adaptive else max(math.ceil(FIXED_GENERATION_MIN_SECONDS * movie.fps),
                                                 goal - int(5 * movie.fps))
             route, _, capacity = planning.fill_picture(
                 candidates, highlights, movie.fps, analysis.frames, min_gap, goal, minimum, {},
-                {}, [goal], lambda _: 0)
+                {}, [goal], lambda _: 0, progress=progress)
             timeline = [clip for clip, _ in route]
             sections = ([ScriptSection(f"part-{i}", part, ()) for i, part in enumerate(custom_parts, 1)]
                         if mode == "Custom Script" else [])

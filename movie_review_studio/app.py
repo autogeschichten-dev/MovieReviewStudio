@@ -305,6 +305,8 @@ class Studio(QMainWindow):
         self.year = QSpinBox()
         self.year.setRange(0, 9999)
         self.year.setSpecialValueText("Unspecified")
+        self.title.editingFinished.connect(self.confirm_import_identity)
+        self.year.editingFinished.connect(self.confirm_import_identity)
         form.addRow("Title", self.title)
         form.addRow("Release year", self.year)
         self.movie_label = QLabel("No movie imported")
@@ -632,6 +634,7 @@ class Studio(QMainWindow):
                     if updated.get(field) == self.film_card.get(field):
                         updated[field] = ""
             self.film_card = updated
+            self.sync_film_identity()
             credentials.save("omdb_key", key.text())
             credentials.save("tmdb_key", tmdb_key.text())
             credentials.save("tmdb_token", tmdb_token.text())
@@ -640,6 +643,7 @@ class Studio(QMainWindow):
             if self.project_path is not None:
                 saved = json.loads(self.project_path.read_text(encoding="utf-8"))
                 saved["film_card"] = self.film_card
+                saved["title"], saved["year"] = self.title.text(), self.year.value()
                 atomic_json(self.project_path, saved)
                 self.statusBar().showMessage("Film information overlay settings saved.")
             else:
@@ -1320,11 +1324,22 @@ class Studio(QMainWindow):
                 selected = [clip for group in director.chapters(candidates, 16) for clip in director.sample_group(group)]
                 count = len(observations(selected, progress))
                 return analysis, audio, count, dialogue_status, vision.failed
-            try:
-                clips, script = director.plan(self.movie, analysis, [], provider, content_mode, lang,
+            def plan_picture(scan):
+                return director.plan(self.movie, scan, [], provider, content_mode, lang,
                                               goal, text, self.cache, progress, observations=observations,
                                               transcript=cues, report=report_path, min_gap=min_gap,
                                               adaptive=adapt)
+            try:
+                from .planning import PictureCapacityError
+                try:
+                    clips, script = plan_picture(analysis)
+                except PictureCapacityError:
+                    from .analysis import recover_cached_picture
+                    recovered = recover_cached_picture(self.movie, analysis, self.cache, progress)
+                    if not recovered.recovered:
+                        raise
+                    analysis = recovered
+                    clips, script = plan_picture(analysis)
             except Exception:
                 from .planning import record_exception
                 record_exception(report_path, "AI review")
@@ -1906,9 +1921,12 @@ class Studio(QMainWindow):
         self.background("Preparing movie source…", load, self.apply_movie)
 
     def apply_movie(self, result):
-        if result[1] != self.source_key:
+        first_source = self.movie is None
+        changed_source = result[1] != self.source_key
+        if changed_source:
             if self.movie is not None:
                 self.film_card = production.CARD_DEFAULTS.copy()
+                self.year.setValue(0)
             self.visual = {}
         self.movie, self.source_key = result
         self.movie_range = None
@@ -1934,8 +1952,9 @@ class Studio(QMainWindow):
             self.waves["voice"] = AudioEvidence()
         self.undo_stack.clear()
         self.redo_stack.clear()
-        if not self.title.text():
+        if changed_source and not self.film_card.get("title") and (not first_source or not self.title.text()):
             self.title.setText((self.movie.original_path or self.movie.path).stem)
+        self.sync_film_identity()
         self.source_playback = False
         self.invalidate_preview()
         self.refresh()
@@ -2111,11 +2130,14 @@ class Studio(QMainWindow):
                         cues = narration.transcript(recording, parts, captions, self.cache, progress)
                     except (OSError, RuntimeError, ValueError):
                         notices.append("Import timed SRT or VTT narration in Visual Editor to place approved images.")
+                nonlinear = self.visual.get("enabled", False) or any(
+                    left.start > right.start for left, right in zip(source_clips, source_clips[1:])
+                    if not left.movie_audio and not right.movie_audio)
                 if adapt or production_mode:
                     picture, sections, schedule, length, aligned = adaptive.fit_recording(
                         recording, source_clips, movie, analysis, self.cache, gap, progress, script=script, cues=cues,
                         notices=notices, omissions=omissions, production=production_mode,
-                        nonlinear=self.visual.get("enabled", False))
+                        nonlinear=nonlinear)
                     if not adapt:
                         _, brand_frames = self.branding_frames(picture)
                         needed = sum(clip.frames for clip in picture) + brand_frames
@@ -2427,10 +2449,21 @@ class Studio(QMainWindow):
             reserve = 0
             if adapt and self.movie.has_audio and not self.cinema_settings.get("omit_auto_audio"):
                 reserve = self.native_reserve() if self.cinema_settings.get("extended") else 25
+            from .planning import PictureCapacityError
+            from .analysis import recover_cached_picture
             try:
-                clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
-                                 goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt,
-                                 nonlinear=self.visual.get("enabled", False))
+                try:
+                    clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
+                                     goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt,
+                                     nonlinear=self.visual.get("enabled", False))
+                except PictureCapacityError:
+                    recovered = recover_cached_picture(self.movie, analysis, self.cache, progress)
+                    if not recovered.recovered:
+                        raise
+                    analysis = recovered
+                    clips = assemble(analysis.candidates, locked, self.movie.fps, analysis.frames,
+                                     goal + reserve, evidence, progress, min_gap=min_gap, adaptive=adapt,
+                                     nonlinear=True)
             except ValueError as error:
                 if not reserve or self.cinema_settings.get("production"):
                     reasons = analysis.rejection_summary() if getattr(analysis, "rejected", ()) else ""
@@ -3233,6 +3266,21 @@ class Studio(QMainWindow):
             rows.sort(key=lambda item: (abs(item[1].frames - self.clips[edit].frames), -item[1].score))
         self.scene_model.update_rows(rows)
 
+    def confirm_import_identity(self):
+        title = self.title.text().strip()
+        year = str(self.year.value()) if self.year.value() else ""
+        current = self.film_card
+        if (title, year) != (current.get("title", ""), current.get("year", "")):
+            self.film_card = dict(current, title=title, year=year, imdb_id="", tmdb_id="")
+            self.invalidate_preview()
+
+    def sync_film_identity(self):
+        if title := self.film_card.get("title", "").strip():
+            self.title.setText(title)
+        year = str(self.film_card.get("year", ""))
+        if year.isdecimal() and self.year.minimum() <= int(year) <= self.year.maximum():
+            self.year.setValue(int(year))
+
     def refresh_title(self):
         movie = self.movie
         self.editor_title.setText(f"{self.title.text() or movie.path.stem}   ·   {clock(movie.duration)} source"
@@ -3401,6 +3449,10 @@ class Studio(QMainWindow):
             else:
                 movie = inspect(source)
             analysis = analyze(movie, self.cache, progress)
+            recovery_cache = self.cache / f"picture-recovery-398-{identity(movie.path)}.json"
+            if recovery_cache.is_file():
+                from .analysis import recover_cached_picture
+                analysis = recover_cached_picture(movie, analysis, self.cache, progress)
             highlights = [
                 replace(fingerprint_highlight(movie, analysis, *item[:2], cache=self.cache,
                                               cuts=tuple(item[2]) if len(item) > 2 else (),
@@ -3518,6 +3570,7 @@ class Studio(QMainWindow):
             self.source_key = payload["source_key"]
             self.title.setText(payload["title"])
             self.year.setValue(payload["year"])
+            self.sync_film_identity()
             self.target.setValue(payload["target"] if payload["version"] >= 3 else payload["target"] * 60)
             self.source_playback = False
             self.invalidate_preview()
