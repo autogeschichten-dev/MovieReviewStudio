@@ -99,7 +99,7 @@ def prepare_movie(path: Path, cache: Path, progress):
     source = inspect(path, allow_untimed=True)
     from .media import source_cache_key
     original_key = identity(path)
-    source_key = source_cache_key(path, cache)
+    source_key = source_cache_key(path, cache) if cache.is_dir() else original_key
     destination = cache / f"normalized-cfr-v1-{source_key}.mov"
 
     def checked(candidate):
@@ -129,13 +129,15 @@ def prepare_movie(path: Path, cache: Path, progress):
         except VariableFrameTiming:
             pass
         else:
-            if identity(path) != original_key or source_cache_key(path, cache) != source_key:
+            if identity(path) != original_key or (cache.is_dir() and source_cache_key(path, cache) != source_key):
                 raise ValueError("The original movie changed during import. Import it again.")
             return source
     fps = working_rate(source.fps, timestamps)
 
     encoders = invoke(["ffmpeg", "-hide_banner", "-encoders"])
     cache.mkdir(parents=True, exist_ok=True)
+    source_key = source_cache_key(path, cache)
+    destination = cache / f"normalized-cfr-v1-{source_key}.mov"
     with tempfile.TemporaryDirectory(prefix="normalize-", dir=cache) as folder:
         pending = Path(folder) / "working.mov"
 
