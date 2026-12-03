@@ -97,7 +97,9 @@ def transcode(source, destination, fps, encoder, audio_codec, progress):
 def prepare_movie(path: Path, cache: Path, progress):
     """Keep CFR sources unchanged and cache a separate, validated working copy for VFR."""
     source = inspect(path, allow_untimed=True)
-    source_key = identity(path)
+    from .media import source_cache_key
+    original_key = identity(path)
+    source_key = source_cache_key(path, cache)
     destination = cache / f"normalized-cfr-v1-{source_key}.mov"
 
     def checked(candidate):
@@ -108,7 +110,7 @@ def prepare_movie(path: Path, cache: Path, progress):
                 or abs(result.duration - source.duration) > max(.10, 2 / float(result.fps))
                 or abs(result.offset - source.offset) > max(.05, 1 / float(result.fps))):
             raise ValueError("The working copy changed the source geometry, duration, or audio alignment.")
-        if identity(path) != source_key:
+        if identity(path) != original_key or source_cache_key(path, cache) != source_key:
             raise ValueError("The original movie changed during import. Import it again.")
         return replace(result, original_path=path)
 
@@ -127,7 +129,7 @@ def prepare_movie(path: Path, cache: Path, progress):
         except VariableFrameTiming:
             pass
         else:
-            if identity(path) != source_key:
+            if identity(path) != original_key or source_cache_key(path, cache) != source_key:
                 raise ValueError("The original movie changed during import. Import it again.")
             return source
     fps = working_rate(source.fps, timestamps)

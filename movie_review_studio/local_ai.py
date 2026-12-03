@@ -140,6 +140,9 @@ def normalize_observation(raw):
     if not isinstance(raw, str) or not raw.strip():
         raise ObservationError("Moondream returned an empty description.")
     text = raw.strip()
+    from .planning import repeats
+    if repeats(text):
+        raise ObservationError("Moondream repeated text instead of describing the frame.")
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
     if fenced:
         text = fenced[1].strip()
@@ -211,12 +214,13 @@ def describe_image(path, model, source_time, *, keep_alive="2m", prompt=PROMPT, 
 
 def usable_frame(path, movie, source_time):
     import cv2
-    from .analysis import measure
+    from . import footage
     pixels = decode_image(path.read_bytes())
     scaled = cv2.resize(pixels, (320, 180), interpolation=cv2.INTER_AREA)
-    _, _, black, unusable, text = measure(scaled, None)
-    edge = source_time < min(90, movie.duration * .06) or source_time > movie.duration * .85
-    return not (black or unusable or (edge and text))
+    left, top, right, bottom = footage.active_picture([scaled])
+    picture = footage.observe(cv2.resize(scaled[top:bottom, left:right], (320, 180)))
+    return not picture.black
+
 
 
 def release_model(model):
@@ -231,7 +235,8 @@ class VisionBatch:
         self.model, self.digest = model, digest
         if digest:
             self.remember_digest(cache, model, digest)
-        self.source_key = identity(movie.path)
+        from .media import source_cache_key
+        self.source_key = source_cache_key(movie.path, cache)
         self.loaded = False
 
     @staticmethod
@@ -253,18 +258,27 @@ class VisionBatch:
         stamp = f"{self.source_key}:{self.model}:{self.digest}:{clip.start}:{clip.end}:v1"
         return self.cache / f"ollama-{sha256(stamp.encode()).hexdigest()}.json"
 
+    def read_observation(self, clip):
+        try:
+            item = json.loads(self.observation_path(clip).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(item, dict):
+            return None
+        start, end = float(clip.start / self.movie.fps), float(clip.end / self.movie.fps)
+        timestamp = item.get("timestamp")
+        if (item.get("source_key", self.source_key) != self.source_key
+                or item.get("model_digest", self.digest) != self.digest
+                or item.get("source_in") != start or item.get("source_out") != end
+                or not isinstance(timestamp, (int, float)) or not start <= timestamp < end):
+            return None
+        from .planning import repeats
+        if repeats(str(item.get("description", ""))):
+            return None
+        return item
+
     def cached_observations(self):
-        result = {}
-        for clip in self.analysis.candidates:
-            try:
-                item = json.loads(self.observation_path(clip).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            start, end = float(clip.start / self.movie.fps), float(clip.end / self.movie.fps)
-            if (isinstance(item, dict) and item.get("source_in") == start and item.get("source_out") == end
-                    and isinstance(item.get("timestamp"), (int, float)) and start <= item["timestamp"] < end):
-                result[clip.start] = item
-        return result
+        return {clip.start: item for clip in self.analysis.candidates if (item := self.read_observation(clip))}
 
     def describe(self, clips, progress, observe=None, *, cache_only=False, allow_empty=False):
         result = {}
@@ -281,13 +295,11 @@ class VisionBatch:
             preview = saved.with_suffix(".jpg")
             source_time = float((clip.start + clip.frames // 2) / self.movie.fps)
             progress(f"Visual AI analysis · {index}/{self.total} · source {source_time:.2f}s")
-            if saved.exists():
-                description = json.loads(saved.read_text(encoding="utf-8"))
-            elif cache_only:
+            description = self.read_observation(clip)
+            if description is None and cache_only:
                 self.failed += 1
                 continue
-            else:
-                description = None
+            if description is None:
                 attempted_provider = False
                 middle = clip.start + clip.frames // 2
                 alternate = clip.start + clip.frames // 4
@@ -313,6 +325,8 @@ class VisionBatch:
                 if description is not None:
                     description["source_in"] = float(clip.start / self.movie.fps)
                     description["source_out"] = float(clip.end / self.movie.fps)
+                    description.update(timestamp=source_time, source_key=self.source_key,
+                                       model_digest=self.digest, cache_schema=1)
                     atomic_json(saved, description)
                 elif attempted_provider:
                     provider_failures += 1
@@ -363,7 +377,8 @@ def dialogue(movie, cache, progress, model="base", *, subtitle_file=None, ocr=Fa
     source = getattr(movie, "original_path", None) or path
     sidecar = Path(subtitle_file) if subtitle_file else next(
         (source.with_suffix(ext) for ext in (".srt", ".vtt") if source.with_suffix(ext).is_file()), None)
-    legacy_stamp = ":".join([identity(path), identity(sidecar) if sidecar else "embedded", model,
+    from .media import source_cache_key
+    legacy_stamp = ":".join([source_cache_key(path, cache), identity(sidecar) if sidecar else "embedded", model,
                              whisper_python(), os.getenv("MRS_WHISPER_CACHE", "")])
     stamp = f"{legacy_stamp}:{ocr}:{translate}"
     saved = cache / f"dialogue-313-{sha256(stamp.encode()).hexdigest()}.json"

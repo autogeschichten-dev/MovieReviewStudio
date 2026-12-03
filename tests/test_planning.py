@@ -106,6 +106,8 @@ class RecoveryTests(TestCase):
                             return {"done_reason": "length", "prompt_eval_count": 697, "eval_count": 640,
                                     "message": {"content": '{"summary":"' +
                                                 "a man in a blue shirt standing in front of a door " * 58}}
+                        if summary_calls in (19, 20):
+                            return {"done_reason": "length", "message": {"content": '{"summary":"Only a partial answer'}}
                     response = {field: "A family walks beside the wooden doorway."}
                 return {"message": {"content": json.dumps(response)}, "done_reason": "stop"}
 
@@ -124,7 +126,9 @@ class RecoveryTests(TestCase):
                 self.assertGreater(repeat_options[1]["repeat_penalty"], repeat_options[0]["repeat_penalty"])
                 self.assertTrue((first_dir / "summary-15-1.json").is_file())
                 self.assertTrue((first_dir / "summary-15-2.json").is_file())
-                self.assertIn("repeated phrases", report.read_text(encoding="utf-8"))
+                diagnostic = report.read_text(encoding="utf-8")
+                self.assertIn("repeated phrases", diagnostic)
+                self.assertIn("deterministic evidence summary", diagnostic)
                 self.assertTrue(all(value.startswith("s") and value != "s999999" for value in first["shots"]))
                 self.assertLess(len(stages[-2][1]), len(stages[-3][1]))
                 interrupt = False

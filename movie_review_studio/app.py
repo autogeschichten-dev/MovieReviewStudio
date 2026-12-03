@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import sys
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, QThreadPool, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QImage, QDesktopServices, QKeySequence, QPixmap, QShortcut, QValidator
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from .analysis import analyze, atomic_json, fingerprint_highlight
-from .media import Cancelled, cancellation, ffmpeg, identity, inspect, invoke, video_seek
+from .media import Cancelled, cancellation, ffmpeg, identity, inspect, invoke, source_cache_key, source_fingerprint, video_seek
 from . import adaptive, director, editorial, local_ai, narration, production
 from .normalize import prepare_movie
 from .ai_settings import AISettingsDialog, model_choices, settings as ai_settings
@@ -138,12 +139,13 @@ class Studio(QMainWindow):
         super().__init__()
         self.cache = cache
         self.project_path = None
+        self.project_id = uuid4().hex
         self.export_diagnostics = None
         self.session_report = None
         self.movie_range = None
         self.scrub_graphic = None
         font_families()
-        self.movie = self.analysis = self.source_key = None
+        self.movie = self.analysis = self.source_key = self.source_sha256 = None
         self.voice = self.music = None
         self.duration_mode = "auto"
         self.visual = {}
@@ -365,6 +367,10 @@ class Studio(QMainWindow):
                        rejected=(*scan.rejected, *excluded))
 
     def movie_analysis(self, progress):
+        fingerprint = source_fingerprint(self.movie.path)
+        if self.source_sha256 is not None and self.source_sha256 != fingerprint:
+            raise ValueError("The source content changed. Reimport the movie before reusing analysis.")
+        self.source_sha256 = fingerprint
         return self.analysis or self.limit_analysis(analyze(self.movie, self.cache, progress),
                                                    self.movie, self.movie_range)
 
@@ -1097,9 +1103,26 @@ class Studio(QMainWindow):
             f"{row['description']}")
         self.vision_panel.show()
 
+    def current_ai_report(self):
+        if self.movie is None:
+            return None
+        source = source_fingerprint(self.movie.path)
+        for path in sorted(self.cache.glob(f"ai-planning-{self.project_id}-*.jsonl"), reverse=True):
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    header = json.loads(stream.readline())
+            except (OSError, ValueError):
+                continue
+            if (isinstance(header, dict) and header.get("source_sha256") == source
+                    and header.get("project_id") == self.project_id and header.get("diagnostic_schema") == 1):
+                return path
+        return None
+
     def open_ai_report(self):
-        if self.planning_report and self.planning_report.is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.planning_report)))
+        report = self.current_ai_report()
+        if report is None:
+            raise ValueError("No verified AI diagnostic report exists for this project. Run or retry AI planning.")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(report)))
 
     def retry_ai(self, cache_only):
         self.require_movie()
@@ -1214,7 +1237,8 @@ class Studio(QMainWindow):
         form.addRow(box)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        provider = director.VisionProvider.from_environment(reasoning.currentText(), text_only=True) if action != "analyze" else None
+        text_model = reasoning.currentText()
+        provider = director.VisionProvider.from_environment(text_model, text_only=True) if action != "analyze" else None
         visual_model, speech_model = visual.currentText(), whisper.currentText()
         AISettingsDialog.store("vision", visual_model)
         AISettingsDialog.store("text", reasoning.currentText())
@@ -1235,9 +1259,18 @@ class Studio(QMainWindow):
         use_speech = speech.isChecked()
 
         source_key = self.source_key
-        report_path = self.cache / f"ai-planning-{source_key}.txt"
-        self.planning_report = report_path
+        from time import time_ns
+        project_id = self.project_id
+        report_path = None
         def work(progress, only_cached, resume):
+            from .planning import VERSION, record
+            from .session_diagnostics import VERSION as app_version
+            if identity(self.movie.path) != source_key:
+                raise ValueError("The source movie changed. Reopen the project or import the movie again.")
+            record(report_path, stage="source verification", project_id=project_id, source_key=source_key,
+                   source_sha256=source_fingerprint(self.movie.path), source_name=self.movie.path.name,
+                   diagnostic_schema=1, planning_schema=VERSION, visual_cache_schema=1,
+                   version=app_version, vision_model=visual_model, text_model=text_model)
             if action != "analyze" and any(clip.locked for clip in self.clips):
                 raise ValueError("Unlock the protected clips before regenerating the whole review.")
             progress("Scene detection · checking movie analysis")
@@ -1248,6 +1281,8 @@ class Studio(QMainWindow):
                 if action == "analyze":
                     raise
                 models = {}
+            record(report_path, stage="model versions", vision_digest=models.get(visual_model)
+                   or local_ai.VisionBatch.remembered_digest(self.cache, visual_model), text_digest=models.get(text_model))
             vision_available = visual_model in models and "moondream" in visual_model.lower()
             if action == "analyze" and not vision_available:
                 raise ValueError(f"Install {visual_model} in Ollama before running visual analysis.")
@@ -1423,11 +1458,13 @@ class Studio(QMainWindow):
         launched = False
 
         def launch(cache_only):
-            nonlocal launched
-            if self.source_key != source_key:
+            nonlocal launched, report_path
+            if self.source_key != source_key or self.project_id != project_id:
                 raise ValueError("This review belongs to a different movie.")
             resume = launched or action == "resume"
             launched = True
+            report_path = self.cache / f"ai-planning-{project_id}-{time_ns():020}.jsonl"
+            self.planning_report = report_path
             self.recovery_panel.hide()
             self.background("Retrying planning from cached evidence…" if cache_only or resume else "Preparing grounded AI review…",
                             lambda progress: work(progress, cache_only, resume), apply,
@@ -1929,9 +1966,11 @@ class Studio(QMainWindow):
                 self.year.setValue(0)
             self.visual = {}
         self.movie, self.source_key = result
+        self.source_sha256 = None
         self.movie_range = None
         self.cinema_settings.pop("production_timeline", None)
         self.project_path = None
+        self.project_id = uuid4().hex
         self.recovery_panel.hide()
         self.evidence_status.hide()
         self.planning_resume = None
@@ -3406,7 +3445,8 @@ class Studio(QMainWindow):
         self.check_output_path(destination)
         linked = director.placements(self.script, self.clips, self.movie.fps)
         atomic_json(destination, {
-            "version": 5, "visual": self.visual, "movie_range": self.movie_range, "branding": self.branding, "film_card": self.film_card, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
+            "version": 5, "project_id": self.project_id,
+            "source_sha256": source_fingerprint(self.movie.path), "visual": self.visual, "movie_range": self.movie_range, "branding": self.branding, "film_card": self.film_card, "duration_mode": self.duration_mode, "cinema": self.cinema_settings,
             "minimum_source_gap_seconds": self.source_gap.value(), "director": {"sections": [dict(s.json_row(), placements=linked[s.id]) for s in self.script],
                                         "approved": self.script_approved, "mode": self.director_mode,
                                         "language": self.director_language, "generated_voice": str(self.generated_voice) if self.generated_voice else None},
@@ -3439,7 +3479,8 @@ class Studio(QMainWindow):
             if payload["version"] not in (1, 2, 3, 4, 5):
                 raise ValueError("Unsupported edit file version.")
             source = Path(payload["movie"])
-            if identity(source) != payload["source_key"]:
+            if (identity(source) != payload["source_key"] or
+                    payload.get("source_sha256") and payload["source_sha256"] != source_fingerprint(source)):
                 raise ValueError("The saved edit references a different or changed movie file.")
             if payload.get("original_movie"):
                 movie = replace(inspect(source), original_path=Path(payload["original_movie"]))
@@ -3449,7 +3490,7 @@ class Studio(QMainWindow):
             else:
                 movie = inspect(source)
             analysis = analyze(movie, self.cache, progress)
-            recovery_cache = self.cache / f"picture-recovery-398-{identity(movie.path)}.json"
+            recovery_cache = self.cache / f"picture-recovery-398-{source_cache_key(movie.path, self.cache)}.json"
             if recovery_cache.is_file():
                 from .analysis import recover_cached_picture
                 analysis = recover_cached_picture(movie, analysis, self.cache, progress)
@@ -3536,6 +3577,13 @@ class Studio(QMainWindow):
             (payload, self.movie, self.analysis, self.highlights, self.clips, tracks, self.waves,
              manager, parts, self.voice_recording) = result
             self.project_path = Path(path)
+            self.source_sha256 = source_fingerprint(self.movie.path)
+            saved_id = payload.get("project_id", "")
+            from hashlib import sha256
+            self.project_id = (saved_id if isinstance(saved_id, str) and re.fullmatch(r"[0-9a-f]{32}", saved_id)
+                               else sha256(str(self.project_path.resolve()).encode()).hexdigest()[:32])
+            self.planning_report = self.planning_resume = None
+            self.recovery_panel.hide()
             self.visual = payload.get("visual", {})
             if "assets" in self.visual:
                 from .image_providers import recover_downloaded_asset

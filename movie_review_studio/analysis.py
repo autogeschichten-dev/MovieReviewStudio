@@ -13,7 +13,7 @@ import numpy as np
 from scenedetect.detectors import ContentDetector
 
 from . import footage
-from .media import Media, ffmpeg, frame_clock, identity, invoke, tool_path, video_seek
+from .media import Media, ffmpeg, frame_clock, identity, invoke, source_cache_key, tool_path, video_seek
 from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlight_cuts, overlaps, validate
 
 WIDTH, HEIGHT = 320, 180
@@ -105,7 +105,8 @@ def atomic_json(path: Path, payload):
 
 
 def analyze(media: Media, cache: Path, progress) -> Analysis:
-    key = identity(media.path)
+    original = identity(media.path)
+    key = source_cache_key(media.path, cache)
     result_path = cache / f"{VERSION}-{key}.json"
     if result_path.exists():
         try:
@@ -226,7 +227,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
         rejected.append(dict(start=black_start, end=index, classification="BLACK_FRAME", reason="No picture detail"))
     if index != count:
         raise ValueError(f"The decoder returned {index} frames, but the source clock lists {count}.")
-    if identity(media.path) != key:
+    if identity(media.path) != original or source_cache_key(media.path, cache) != key:
         raise ValueError("The source changed during analysis. Import it again.")
     atomic_json(result_path, {"frames": count, "offset": offset, "candidates": [asdict(c) for c in candidates],
                               "shot_starts": shot_starts, "rejected": rejected})
@@ -245,7 +246,7 @@ def recover_cached_picture(movie, scan, cache, progress):
            and 0 < row["end"] - row["start"] <= int(5 * movie.fps)]
     if not old:
         return scan
-    report = cache / f"picture-recovery-398-{identity(movie.path)}.json"
+    report = cache / f"picture-recovery-398-{source_cache_key(movie.path, cache)}.json"
     try:
         saved = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError):

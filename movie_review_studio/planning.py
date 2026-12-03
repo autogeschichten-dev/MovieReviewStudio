@@ -2,6 +2,7 @@
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from fractions import Fraction
 import json
@@ -46,7 +47,8 @@ def repeats(text):
             phrase = words[pos:pos + width]
             if words[pos:pos + width * count] == phrase * count:
                 return True
-    return False
+    phrases = Counter(tuple(words[i:i + 4]) for i in range(len(words) - 3))
+    return any(count >= 3 for count in phrases.values())
 
 
 def visual_text(facts, *, legacy=False):
@@ -57,7 +59,8 @@ def visual_text(facts, *, legacy=False):
         for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
             sentence = re.sub(r"^(?:the|this) (?:image|picture|frame) (?:shows|depicts|contains)\s+", "", sentence, flags=re.I)
             if (not re.search(r"[^\W\d_]{2,}", sentence) or repeats(sentence)
-                    or (not legacy and (re.fullmatch(r"[\s\d.,():xXyYwWhH=+%\[\]\-]+", sentence)
+                    or (not legacy and (re.search(r"\b(?:web(?:site|page)|movie poster|subtitle(?:s)? (?:say|read|indicate))\b", sentence, re.I)
+                                        or re.fullmatch(r"[\s\d.,():xXyYwWhH=+%\[\]\-]+", sentence)
                                         or sentence.endswith(("...", "…"))
                                         or re.search(r"\s+(?:the|a|an|and|with|of|in|into|onto|to|on)$", sentence, re.I)))
                     or re.fullmatch(r"[\s\d.,():xX=\[\]\-]+", sentence)
@@ -139,6 +142,7 @@ def read_checkpoint(path, default):
 
 
 def record(path, **entry):
+    entry.setdefault("timestamp_utc", datetime.now(timezone.utc).isoformat())
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(exact(entry), ensure_ascii=False) + "\n")
 
@@ -445,8 +449,9 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     stamp = [VERSION, planner.model_version, planner.context, getattr(provider, "url", ""), mode, language,
              cache_target(target), custom, min_gap, list((sid, row.clip.end, row.text, row.time, row.uncertain) for sid, row in shots.items()),
              [(c.start, c.end) for c in highlights], transcript, str(movie.fps)]
-    from .media import identity
-    stamp.append(identity(movie.path))
+    from .media import source_cache_key
+    stamp.append(source_cache_key(movie.path, cache))
+    record(report, stage="planning model", model_version=planner.model_version, planning_schema=VERSION)
     key = sha256(json.dumps(stamp, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     directory = cache / f"planning-v312-{key}"
     directory.mkdir(exist_ok=True)
@@ -504,44 +509,48 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
         if any(not group for group in groups):
             raise GenerationError("Too few observed shots for the custom script sections.")
 
-    def cached_text(stage, field, payload, limit=240, depth=0):
+    def cached_text(stage, field, payload, limit=240, *, split=True):
         path = directory / f"{stage}.json"
-        if path.is_file():
-            item = read_checkpoint(path, None)
-            if isinstance(item, str) and item.strip() and not repeats(item):
-                progress(f"Cache reuse · {stage}")
-                return item
+        saved = read_checkpoint(path, None)
+        if isinstance(saved, str) and saved.strip() and not repeats(saved) and len(saved.split()) <= 40:
+            progress(f"Cache reuse · {stage}")
+            return saved
         requested = {**payload, "instruction": "Write one concise non-repeating paragraph of at most 40 words."}
-        item = None
         failure = None
         for attempt in range(2):
             try:
                 item = planner.ask(stage, requested, schema_text(field), cache, progress, attempt=attempt).get(field)
-                break
-            except RuntimeError as error:
-                raise GenerationError(str(error)) from error
-            except ValueError as error:
+                if not isinstance(item, str) or not item.strip() or len(item.split()) > 40 or repeats(item):
+                    raise GenerationError("Summary was empty, repetitive, or longer than 40 words.")
+            except (RuntimeError, ValueError) as error:
                 failure = error
                 record(report, stage=stage, retry=attempt + 1, error=str(error))
-                progress(f"{stage} · recovery attempt {attempt + 1}/2 · {error}")
-        if not item:
-            if isinstance(failure, OutputLimit):
-                raise failure
-            evidence = requested.get("evidence", [])
+                if isinstance(error, RuntimeError):
+                    break
+            else:
+                atomic_json(path, item.strip())
+                return item.strip()
+        evidence = payload.get("evidence", ())
+        if split and isinstance(failure, GenerationError) and not isinstance(failure, OutputLimit):
             if len(evidence) == 1 and len(evidence[0][0]) > 1:
                 anchors, description, uncertain = evidence[0]
                 midpoint = len(anchors) // 2
                 evidence = [[anchors[:midpoint], description, uncertain],
                             [anchors[midpoint:], description, uncertain]]
-            if depth >= 3 or len(evidence) < 2:
-                raise GenerationError(f"{stage} could not complete. {failure}") from None
-            midpoint = len(evidence) // 2
-            progress(f"{stage} · splitting evidence into smaller batches")
-            parts = [cached_text(f"{stage}-{part}", field, {**payload, "evidence": rows}, depth=depth + 1)
-                     for part, rows in enumerate((evidence[:midpoint], evidence[midpoint:]), 1)]
-            item = " ".join(dict.fromkeys(parts))
-        atomic_json(path, item.strip())
-        return item.strip()
+            if len(evidence) >= 2:
+                midpoint = len(evidence) // 2
+                parts = [cached_text(f"{stage}-{part}", field, {**payload, "evidence": rows}, split=False)
+                         for part, rows in enumerate((evidence[:midpoint], evidence[midpoint:]), 1)]
+                item = " ".join(" ".join(dict.fromkeys(parts)).split()[:40])
+                atomic_json(path, item)
+                return item
+        facts = [row[1] for row in payload.get("evidence", ()) if len(row) > 1]
+        facts += [item for key in ("parts", "summaries") for item in payload.get(key, ()) if isinstance(item, str)]
+        summary = " ".join(visual_text(facts).split()[:40])
+        record(report, stage=stage, method="deterministic evidence summary", reason=str(failure))
+        summary = summary or "No reliable visual summary was available."
+        atomic_json(path, summary)
+        return summary
 
     summaries = []
     chapter_cues = []

@@ -9,7 +9,7 @@ import numpy as np
 
 from . import footage
 from .analysis import source_fragment
-from .media import ffmpeg, identity, video_seek
+from .media import ffmpeg, source_cache_key, video_seek
 from .model import overlaps, validate, video_segments
 
 
@@ -59,7 +59,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
     screened = {}
     rejected = getattr(analysis, "rejected", ())
     repairs = diagnostics.setdefault("footage_repairs", [])
-    source_key = identity(movie.path)
+    source_key = source_cache_key(movie.path, cache)
     forced = forced or {}
 
     def check(clip):

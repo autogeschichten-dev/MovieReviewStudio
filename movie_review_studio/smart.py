@@ -49,7 +49,8 @@ def audio_evidence(path, cache, progress, *, movie=False, transcriber=None, subt
     subtitle_path = subtitle_source or path
     subtitle = next((subtitle_path.with_suffix(suffix) for suffix in ('.srt', '.vtt')
                      if subtitle_path.with_suffix(suffix).is_file()), None) if movie else None
-    key = identity(path)
+    from .media import source_cache_key
+    key = source_cache_key(path, cache) if movie else identity(path)
     stamp = identity(subtitle) if subtitle else 'embedded' if movie else 'audio'
     cached = cache / f'evidence-1-{key}-{stamp}.json'
     if cached.is_file() and transcriber is None:

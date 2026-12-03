@@ -2,6 +2,7 @@
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 import hashlib
 import json
@@ -102,6 +103,48 @@ def inspect(path: Path, *, video: bool = True, allow_untimed=False) -> Media:
 def identity(path: Path) -> str:
     stat = path.stat()
     return hashlib.sha256(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _content_sha256(path, size, modified, changed):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(4 * 1024 * 1024):
+            stop = cancellation.get()
+            if stop is not None and stop.is_set():
+                raise Cancelled()
+            digest.update(block)
+    stat = path.stat()
+    if (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (size, modified, changed):
+        raise ValueError("The source media changed while its fingerprint was being verified.")
+    return digest.hexdigest()
+
+
+def source_fingerprint(path):
+    path = path.resolve()
+    stat = path.stat()
+    # Windows creation time does not reliably track in-place changes.
+    digest = _content_sha256.__wrapped__ if sys.platform == "win32" else _content_sha256
+    return digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def source_cache_key(path, cache):
+    """Bind the existing path-based cache namespace to verified file content."""
+    from .analysis import atomic_json
+
+    legacy = identity(path)
+    fingerprint = source_fingerprint(path)
+    marker = cache / f"source-fingerprint-{legacy}.json"
+    try:
+        bound = json.loads(marker.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        atomic_json(marker, {"schema": 1, "sha256": fingerprint})
+        return legacy
+    except (OSError, ValueError):
+        bound = None
+    if bound == {"schema": 1, "sha256": fingerprint}:
+        return legacy
+    return hashlib.sha256(f"source-v1:{legacy}:{fingerprint}".encode()).hexdigest()
 
 
 class VariableFrameTiming(ValueError):
