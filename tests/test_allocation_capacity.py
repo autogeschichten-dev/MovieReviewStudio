@@ -115,15 +115,6 @@ class AllocationMediaTests(TestCase):
                     narration_files.append(narration.read_part(path, root, lambda _: None))
                 voice = narration.merge(narration_files, 0, False, root, lambda _: None)
                 validate(clips, movie.fps, frames, final=True, narration_samples=voice.frames)
-                schedule = []
-                cursor = spoken = 0
-                for original, first, last in render.audio_spans(clips):
-                    if not original:
-                        count = (last - first) * narration.RATE
-                        schedule.append((cursor, spoken, spoken + count))
-                        spoken += count
-                    cursor += (last - first) * narration.RATE
-                bed = narration.materialize(voice, schedule, cursor, root)
                 music, brand = root / "music.wav", root / "branding.mp4"
                 ffmpeg("-f", "lavfi", "-i", "sine=f=160:r=48000:d=3", str(music))
                 ffmpeg("-f", "lavfi", "-i", "color=green:s=96x64:r=8:d=7",
@@ -133,7 +124,7 @@ class AllocationMediaTests(TestCase):
                 out, details = root / "review.mp4", {}
                 with patch.object(render, "dimensions", return_value=(320, 180)):
                     render.render(movie, analysis.Analysis(frames, offset, candidates), clips,
-                                  bed, music, root, lambda _: None, destination=out, mix=render.Mix(),
+                                  voice.path, music, root, lambda _: None, destination=out, mix=render.Mix(),
                                   managed_voice=True, isolated_native=True, narration_samples=voice.frames,
                                   branding=branding, card=card, diagnostics=details)
                 self.assertEqual(details["actual_video_end_seconds"], 1006)
