@@ -310,7 +310,7 @@ def fill_picture(candidates, highlights, fps, source_frames, min_gap, goal, mini
 
     pool = {}
     rejected = Counter()
-    keys = {}
+    keys = set()
     semantic_ranges = {(shot.clip.start, shot.clip.end): sid for sid, shot in eligible.items()}
     preferred = set()
     for clip in candidates:
@@ -326,9 +326,9 @@ def fill_picture(candidates, highlights, fps, source_frames, min_gap, goal, mini
         else:
             model_key = semantic_ranges.get(key)
             sid = model_key or f"s{clip.start}"
-            if sid in pool and model_key is None:
+            if model_key is None and (sid in pool or sid in eligible):
                 sid = f"{sid}:{clip.end}"
-            keys[key] = sid
+            keys.add(key)
             if model_key:
                 pool[sid] = replace(eligible[model_key], clip=clip)
                 preferred.add(sid)

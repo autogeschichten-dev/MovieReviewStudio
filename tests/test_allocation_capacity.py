@@ -43,7 +43,7 @@ class AllocationCapacityTests(TestCase):
         candidates, _, frames = indexed(fps)
         start = candidates[0]
         # An overlapping shorter alternative, a duplicate, and an invalid timestamp.
-        pool = [*candidates, replace(start, end=start.end - 1), start, replace(start, start=-1)]
+        pool = [replace(start, end=start.end - 1), *candidates, start, replace(start, start=-1)]
         semantic = {f"s{clip.start}": planning.Shot(f"s{clip.start}", clip, "urns of water " * 6, 0, "")
                     for clip in candidates[:30]}
         report = {}
@@ -94,14 +94,14 @@ class AllocationMediaTests(TestCase):
                 raw.write_bytes(b"".join(picture.tobytes() for picture in plates))
                 ffmpeg("-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", "48x32",
                        "-framerate", "1/6", "-i", str(raw), "-f", "lavfi", "-i",
-                       f"sine=f=320:r=48000:d={frames}", "-vf", "fps=1", "-c:v", "libx264",
+                       f"sine=f=320:r=8000:d={frames}", "-vf", "fps=1", "-c:v", "libx264",
                        "-preset", "ultrafast", "-c:a", "aac", "-b:a", "32k", "-shortest", str(source))
                 movie = inspect(source)
                 frames, offset = frame_clock(movie)
                 candidates = [c for c in candidates if c.end <= frames]
                 audit = {}
                 route, _, _ = planning.fill_picture(candidates, [], movie.fps, frames, 5, 999, 999,
-                                                      {}, {}, [999], lambda _: None, diagnostics=audit)
+                                                      {}, {}, [999], lambda _: 0, diagnostics=audit)
                 clips = [clip for clip, _ in route]
                 clips[-4] = replace(clips[-4], end=clips[-4].end - (sum(c.frames for c in clips) - 999))
                 for role, position in (("Opening", 0), ("Highlight 1", 40), ("Highlight 2", 90),

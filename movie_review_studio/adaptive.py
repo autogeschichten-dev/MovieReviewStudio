@@ -718,7 +718,7 @@ def unused_picture(analysis, reserved):
 
 
 def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap, target=None):
-    """Redistribute ordinary picture through the existing strict chronological route."""
+    """Redistribute unused movie picture while keeping the protected edits."""
     from .planning import Shot, longest_route
 
     protected = [clip for clip in body if clip.locked or clip.role]
@@ -733,8 +733,11 @@ def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap, 
     if target is not None and sum(clip.frames for clip in best) < target:
         from .allocation import allocate
         reserved_frames = sum(clip.frames for clip in anchors if clip.movie_audio)
-        preferred = {str(clip.start) for clip in body}
-        route, _ = allocate([(shot.clip, sid) for sid, shot in pool.items()], anchors,
+        preferred = {(clip.start, clip.end) for clip in body}
+        options = {(clip.start, clip.end): clip for clip in analysis.candidates
+                   if not (clip.production_card or clip.movie_audio or clip.gap)
+                   and 0 <= clip.start < clip.end <= analysis.frames and clip.frames <= 5 * movie.fps}
+        route, _ = allocate([(clip, key) for key, clip in options.items()], anchors,
                             movie.fps, analysis.frames, min_gap, target + reserved_frames,
                             preferred, lambda _: None, {})
         if route:
