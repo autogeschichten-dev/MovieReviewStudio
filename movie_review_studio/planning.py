@@ -305,15 +305,42 @@ def fit_route(route, chapters, budgets, model_ids, fps, min_gap, goal, minimum):
 
 def fill_picture(candidates, highlights, fps, source_frames, min_gap, goal, minimum, eligible,
                  owners, budgets, chapter_at, *, progress=lambda _: None, diagnostics=None):
-    """Fill from the chronological shot index while retaining evidence as a preference."""
-    pool = dict(eligible)
+    """Fill from the technical shot index, with semantic evidence as a preference."""
+    from .allocation import allocate, coverage
+
+    pool = {}
+    rejected = Counter()
+    keys = {}
+    semantic_ranges = {(shot.clip.start, shot.clip.end): sid for sid, shot in eligible.items()}
+    preferred = set()
     for clip in candidates:
-        if clip.production_card or clip.gap or not (0 <= clip.start < clip.end <= source_frames and clip.frames <= 5 * fps):
-            continue
-        sid = f"s{clip.start}"
-        if sid not in pool:
-            pool[sid] = Shot(sid, clip, "", float(clip.start / fps), "")
-            owners[sid] = chapter_at(clip.start)
+        key = clip.start, clip.end
+        if clip.production_card or clip.gap:
+            rejected["flagged_non_picture"] += 1
+        elif not 0 <= clip.start < clip.end <= source_frames:
+            rejected["invalid_source_range"] += 1
+        elif clip.frames > int(5 * fps):
+            rejected["fragment_too_long"] += 1
+        elif key in keys:
+            rejected["duplicate_source_interval"] += 1
+        else:
+            model_key = semantic_ranges.get(key)
+            sid = model_key or f"s{clip.start}"
+            if sid in pool and model_key is None:
+                sid = f"{sid}:{clip.end}"
+            keys[key] = sid
+            if model_key:
+                pool[sid] = replace(eligible[model_key], clip=clip)
+                preferred.add(sid)
+            else:
+                pool[sid] = Shot(sid, clip, "", float(clip.start / fps), "")
+            owners.setdefault(sid, chapter_at(clip.start))
+    if diagnostics is not None:
+        diagnostics.update(indexed_count=len(candidates), technical_count=len(pool),
+                           indexed_seconds=float(sum(max(0, c.frames) for c in candidates) / fps),
+                           unique_technical_seconds=float(coverage([item.clip for item in pool.values()]) / fps),
+                           technical_exclusions=dict(rejected), semantic_ranked=len(preferred),
+                           technical_only=len(pool) - len(preferred))
     route = longest_route(pool, highlights, fps, min_gap)
     capacity = sum(clip.frames for clip, _ in route)
     if diagnostics is not None:
@@ -335,29 +362,21 @@ def fill_picture(candidates, highlights, fps, source_frames, min_gap, goal, mini
             excluded[reasons[0] if reasons else "not_used_in_longest_route"] += 1
         diagnostics.update(chronological_seconds=float(capacity / fps), chronological_exclusions=dict(excluded))
     if capacity < minimum or not route:
-        from .smart import AudioEvidence, assemble
-        from .model import overlaps
-        by_range = {(item.clip.start, item.clip.end): sid for sid, item in pool.items()}
-        ranked = [replace(item.clip, score=item.clip.score + (2 if sid in eligible else 0))
-                  for sid, item in pool.items()]
-        progress("Chronological picture falls short · trying validated non-linear source cuts")
-        if diagnostics is not None:
-            diagnostics["nonlinear_attempted"] = True
-        try:
-            edited = assemble(ranked, highlights, fps, source_frames, Fraction(minimum) / fps,
-                              AudioEvidence(), progress, min_gap=min_gap, adaptive=True, nonlinear=True)
-        except ValueError as error:
-            available = sum(item.clip.frames for item in pool.values()
-                            if not any(overlaps(item.clip, original) for original in highlights))
+        progress("Chronological picture falls short · allocating disjoint footage and rebuilding the cut order")
+        audit = diagnostics if diagnostics is not None else {}
+        audit["nonlinear_attempted"] = True
+        route, found = allocate([(item.clip, sid) for sid, item in pool.items()], highlights,
+                                fps, source_frames, min_gap, minimum, preferred, progress, audit)
+        if not route:
+            upper = audit.get("disjoint_upper_bound_seconds", 0)
+            conclusion = ("The disjoint source capacity is insufficient." if upper < float(minimum / fps) else
+                          "The bounded non-linear search did not find a valid cut order.")
             raise PictureCapacityError(
                 f"Available chronological picture: {float(capacity / fps):.3f} s. "
-                f"{len(pool)} indexed candidates provide {float(available / fps):.3f} s before cut constraints. "
-                f"Non-linear selection could not cover the {float(minimum / fps):.3f} s requirement without "
-                f"violating source gap, overlap, or duplicate rules. {error}") from error
-        protected = {(clip.start, clip.end) for clip in highlights}
-        route = [(clip, None) if (clip.start, clip.end) in protected
-                 else (pool[by_range[(clip.start, clip.end)]].clip, by_range[(clip.start, clip.end)]) for clip in edited]
-        capacity = sum(clip.frames for clip, _ in route)
+                f"{len(pool)} indexed candidates, {upper:.3f} s disjoint upper bound, "
+                f"{float(minimum / fps):.3f} s required. {conclusion} Best non-linear selection: "
+                f"{float(found / fps):.3f} s. Inspect the allocation diagnostic for exclusions.")
+        capacity = found
     return fit_route(route, owners, budgets, set(eligible), fps, min_gap, goal, minimum), pool, capacity
 
 
@@ -716,6 +735,11 @@ def plan(movie, analysis, highlights, provider, mode, language, target, custom, 
     owners = {sid: index for index, row in enumerate(chapter_rows) for sid in row[5]}
     inspected = {f"s{start}" for start in observations}
     inspected.update(shots)
+    record(report, stage="semantic ranking coverage",
+           missing_ai_descriptions=len({clip.start for clip in clips} - set(observations)),
+           observed_without_narration_match=len(inspected - eligible.keys()),
+           dialogue_cue_count=len(transcript),
+           technical_exclusions_for_missing_semantics=0)
     cut_rejections = 0
     def report_duration(stage, frames, rejected):
         values = {"selected_seconds": float(frames / movie.fps),

@@ -5,6 +5,7 @@ from math import ceil
 from typing import Protocol
 
 import numpy as np
+from functools import lru_cache
 
 MAX_CLIP_SECONDS = 5
 DEFAULT_SOURCE_GAP = 5
@@ -130,12 +131,16 @@ class ClipRanker(Protocol):
         """Rank a candidate. Implementations may use future narration context."""
 
 
+@lru_cache(maxsize=32768)
+def signature_pixels(value):
+    return np.frombuffer(bytes.fromhex(value), dtype=np.uint8).astype(np.int16)
+
+
 def similar(left: Signature, right: Signature) -> bool:
     if (left.phash ^ right.phash).bit_count() > 12:
         return False
-    a = np.frombuffer(bytes.fromhex(left.pixels), dtype=np.uint8).astype(np.int16)
-    b = np.frombuffer(bytes.fromhex(right.pixels), dtype=np.uint8)
-    return float(np.mean(np.abs(a - b))) <= 19
+    difference = np.abs(signature_pixels(left.pixels) - signature_pixels(right.pixels))
+    return float(difference.mean()) <= 12 and np.count_nonzero(difference <= 12) * 4 >= difference.size * 3
 
 
 def source_gap(left: Clip, right: Clip) -> int:
@@ -152,9 +157,14 @@ def cut_issue(left: Clip, right: Clip, fps=None, min_gap=DEFAULT_SOURCE_GAP):
         return None
     if left.shot is not None and left.shot == right.shot:
         return "continuous_source"
-    if any(similar(a, b) for a in left.last for b in right.first) or any(
-        similar(a, b) for a in left.samples for b in right.samples
-    ):
+    def resembles_run(a, b):
+        # A shared shadow or static composition at one sampled instant is
+        # weak evidence. Confirm similarity across the sampled runs.
+        return (bool(a and b)
+                and sum(any(similar(x, y) for y in b) for x in a) * 2 > len(a)
+                and sum(any(similar(x, y) for x in a) for y in b) * 2 > len(b))
+
+    if resembles_run(left.last, right.first) or resembles_run(left.samples, right.samples):
         return "similar_visuals"
     if fps is not None:
         gap = source_gap(left, right)

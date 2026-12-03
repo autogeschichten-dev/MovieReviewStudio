@@ -242,11 +242,16 @@ def assemble(candidates, highlights, fps, source_frames, target_seconds, evidenc
             route = longest_route(pool, highlights, fps, min_gap)
             capacity = sum(c.frames for c, _ in route)
             if capacity < minimum:
-                if not nonlinear:
-                    progress("Chronological picture falls short · searching non-linear cuts")
-                    return assemble(candidates, highlights, fps, source_frames, target_seconds,
-                                    evidence, progress, min_gap=min_gap, adaptive=adaptive, nonlinear=True)
-                raise PictureCapacityError(f"Available chronological picture: {float(capacity / fps):.3f} s under source gap, overlap, and visual cut rules.")
+                from .allocation import allocate
+                report = {}
+                route, found = allocate([(item.clip, key) for key, item in pool.items()], highlights,
+                                        fps, source_frames, min_gap, minimum, set(), progress, report)
+                if not route:
+                    raise PictureCapacityError(
+                        f"Available chronological picture: {float(capacity / fps):.3f} s. "
+                        f"Best non-linear selection: {float(found / fps):.3f} s. "
+                        f"Disjoint source upper bound: {report['disjoint_upper_bound_seconds']:.3f} s. "
+                        f"Required: {float(minimum / fps):.3f} s.")
             selected = [c for c, _ in route if c.role not in {"Opening", "Ending"}]
         else:
             raise ValueError('There is insufficient distinct usable footage for the chosen 17–18 minute target and source separation.')

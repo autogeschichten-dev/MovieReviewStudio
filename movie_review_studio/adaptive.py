@@ -717,22 +717,29 @@ def unused_picture(analysis, reserved):
             and not any(reuses_picture(clip, used) for used in reserved))
 
 
-def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap):
+def rebuild_picture(body, originals, opening, ending, movie, analysis, min_gap, target=None):
     """Redistribute ordinary picture through the existing strict chronological route."""
     from .planning import Shot, longest_route
 
     protected = [clip for clip in body if clip.locked or clip.role]
-    if protected != sorted(protected, key=lambda clip: clip.start):
-        return body
     anchors = [*opening, *protected, *ending]
-    if anchors != sorted(anchors, key=lambda clip: clip.start):
-        return body
     candidates = (clip for clip in unused_picture(analysis, [*originals, *protected])
                   if 0 < clip.frames <= 5 * movie.fps)
     pool = {str(clip.start): Shot(str(clip.start), clip, "", 0, "") for clip in candidates}
-    route = longest_route(pool, anchors, movie.fps, min_gap)
+    route = (longest_route(pool, anchors, movie.fps, min_gap)
+             if anchors == sorted(anchors, key=lambda clip: clip.start) else [])
     rebuilt = [clip for clip, _ in route if not clip.movie_audio]
-    return max((body, rebuilt), key=lambda clips: sum(clip.frames for clip in clips))
+    best = max((body, rebuilt), key=lambda clips: sum(clip.frames for clip in clips))
+    if target is not None and sum(clip.frames for clip in best) < target:
+        from .allocation import allocate
+        reserved_frames = sum(clip.frames for clip in anchors if clip.movie_audio)
+        preferred = {str(clip.start) for clip in body}
+        route, _ = allocate([(shot.clip, sid) for sid, shot in pool.items()], anchors,
+                            movie.fps, analysis.frames, min_gap, target + reserved_frames,
+                            preferred, lambda _: None, {})
+        if route:
+            return [clip for clip, _ in route if not clip.movie_audio]
+    return best
 
 
 def part_breaks(recording, count, fps, cues, *, distributed=False):
@@ -790,8 +797,8 @@ def fit_native_parts(recording, clips, movie, analysis, cache, min_gap, progress
     bookends = opening + ending
     if available < reserve:
         body = grow_picture(body, bookends, reserve - available, movie, analysis, min_gap, (), nonlinear=nonlinear)
-        if not nonlinear and sum(clip.frames for clip in body) < reserve:
-            body = rebuild_picture(body, bookends, opening, ending, movie, analysis, min_gap)
+        if sum(clip.frames for clip in body) < reserve:
+            body = rebuild_picture(body, bookends, opening, ending, movie, analysis, min_gap, reserve)
 
     progress("Fitting narrated picture to imported part and sentence boundaries…")
     result = list(opening)
@@ -929,9 +936,9 @@ def fit_recording(recording, clips, movie, analysis, cache, min_gap, progress, *
             if script:
                 body = grow_picture(body, original, total - expanded, movie, analysis, min_gap, (), nonlinear=nonlinear)
                 expanded = sum(clip.frames for clip in body)
-            if expanded < total and not nonlinear:
+            if expanded < total:
                 progress("Redistributing narrated picture across unused cached cuts…")
-                body = rebuild_picture(body, original, opening, ending, movie, analysis, min_gap)
+                body = rebuild_picture(body, original, opening, ending, movie, analysis, min_gap, total)
                 expanded = sum(clip.frames for clip in body)
         if expanded < total:
             raise ValueError(f"Narration needs {float(total / fps):.3f} s of picture. "
