@@ -102,7 +102,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
     source_key = source_cache_key(movie.path, cache)
     forced = dict(forced or {})
     invalid_candidates = diagnostics.setdefault("invalid_cached_candidates", [])
-    candidate_ranges = {(c.start, c.end) for c in analysis.candidates}
+    candidate_ranges = {(c.start, c.end) for c in getattr(analysis, "candidates", ())}
 
     def check(clip):
         key = clip.start, clip.end
