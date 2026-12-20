@@ -127,7 +127,10 @@ class Timeline(QWidget):
         return min(self.total, max(0, (x - LABEL_WIDTH) / max(1, self.width() - LABEL_WIDTH - 8) * self.total))
 
     def row_at(self, x):
-        return min(len(self.starts) - 1, bisect_right(self.starts, self.frame_at(x)) - 1)
+        return self.row_at_frame(self.frame_at(x))
+
+    def row_at_frame(self, frame):
+        return min(len(self.starts) - 1, bisect_right(self.starts, frame) - 1)
 
     def update_regions(self):
         studio = self.studio

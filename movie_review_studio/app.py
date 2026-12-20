@@ -3277,7 +3277,7 @@ class Studio(QMainWindow):
                                  autoplay=False, muted=not self.branding.get("audio", True))
             self.playhead.setText("Branding intro")
             return
-        row = self.timeline.row_at(self.timeline.x_at(frame))
+        row = self.timeline.row_at_frame(frame)
         image = next((item for item in self.image_slots if item.position <= frame < item.position + item.frames), None)
         if image and not (self.montage_playback and self.play_entry is None):
             self.still.setPixmap(QPixmap(image.path).scaled(
@@ -3510,7 +3510,7 @@ class Studio(QMainWindow):
         ready_to_export = bool(self.clips) and not gaps and not conflicts
         self.export_button.setEnabled(ready_to_export)
         self.publication_status.setText(publication_note(self.visual, self.music))
-        self.total_label.setText(f"{self.total_label.text()} · {conflicts} visual violations")
+        self.total_label.setText(f"{self.total_label.text()} · {conflicts} timeline conflicts · footage screened during repair and export")
 
     def save_project(self):
         self.require_movie(True)
@@ -3568,7 +3568,7 @@ class Studio(QMainWindow):
             else:
                 movie = inspect(source)
             analysis = analyze(movie, self.cache, progress)
-            recovery_cache = self.cache / f"picture-recovery-398-{source_cache_key(movie.path, self.cache)}.json"
+            recovery_cache = self.cache / f"picture-recovery-402-{source_cache_key(movie.path, self.cache)}.json"
             if recovery_cache.is_file():
                 from .analysis import recover_cached_picture
                 analysis = recover_cached_picture(movie, analysis, self.cache, progress)

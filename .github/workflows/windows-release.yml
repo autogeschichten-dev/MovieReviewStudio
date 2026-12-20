@@ -4,6 +4,7 @@ on:
   push:
     branches: [fix/v4.0.1-stability]
     tags:
+      - 'v4.0.2'
       - 'stage1-windows-v*'
       - 'stage2-windows-v*'
       - 'stage3-windows-v*'
@@ -31,13 +32,17 @@ jobs:
       # Use the verified v4 packaging profile for this branch, but check out
       # the exact pushed SHA. A branch build only uploads an Actions artifact.
       - name: Configure v4.0.1 candidate
-        if: github.event_name == 'push' && github.ref == 'refs/heads/fix/v4.0.1-stability'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/v4.0.1-stability' || github.ref == 'refs/tags/v4.0.2')
         shell: bash
         run: |
           echo "RELEASE_TAG=stage3-windows-v4.0.0-release" >> "$GITHUB_ENV"
           echo "REUSE_WINDOWS_MEDIA=true" >> "$GITHUB_ENV"
           echo "REUSE_LAME_MEDIA=true" >> "$GITHUB_ENV"
-          echo "ZIP_NAME=MovieReviewStudio-V4.0.1-Windows.zip" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v4.0.2 ]]; then
+            echo "ZIP_NAME=MovieReviewStudio-V4.0.2-Windows.zip" >> "$GITHUB_ENV"
+          else
+            echo "ZIP_NAME=MovieReviewStudio-V4.0.1-Windows.zip" >> "$GITHUB_ENV"
+          fi
       - name: Validate release tag
         shell: bash
         run: |
@@ -293,8 +298,22 @@ jobs:
           name: windows-x64
       - name: Publish verified ZIP
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF" == refs/tags/v4.0.2 ]]; then
+            set -euo pipefail
+            package=MovieReviewStudio-V4.0.2-Windows.zip
+            unzip -tq "$package"
+            unzip -Z1 "$package" | grep -E 'MovieReviewStudio[/\\]RUN_WINDOWS[.]bat$'
+            size=$(stat -c %s "$package")
+            digest=$(sha256sum "$package" | cut -d' ' -f1)
+            gh release create v4.0.2 "$package" --verify-tag --title 'Movie Review Studio V4.0.2' \
+              --notes "Windows x64 package. Extract the ZIP and run RUN_WINDOWS.bat. Size in bytes — $size. SHA-256 — $digest."
+            curl -fsSL "https://github.com/$GH_REPO/releases/download/v4.0.2/$package" -o "download-$package"
+            cmp "$package" "download-$package"
+            exit
+          fi
           title="Movie Review Studio for Windows x64 ($RELEASE_TAG)"
           if [[ "$RELEASE_TAG" == "stage3-windows-v3.1.4" ]]; then
             title="Movie Review Studio V3.1.4 — Anti-Adjacent Protection Update"

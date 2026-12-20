@@ -40,14 +40,14 @@ def inspect_fragment(movie, clip, source_frames, measurements=None):
     if measurements is not None:
         measurements.update(active_picture=[left, top, right, bottom],
                             sampled_frames=len(active[::step]), mean_luma=float(pixels[::step].mean()))
-    for gray in pixels:
-        if footage.blank(gray):
+    for frame, gray in zip(active, pixels):
+        if footage.blank(gray) and frame.max() < 82:
             return "BLACK_FRAME"
     evidence = [footage.observe(cv2.resize(frame, size)) for frame in active[::step]]
     # Cuts can straddle a title card for less than the normal sampling period.
     for index in {0, len(active) - 1}:
         sample = footage.observe(cv2.resize(active[index], size))
-        if sample.empty_matte_ink and sample.central_text:
+        if sample.empty_matte_ink:
             return "END_CREDITS" if clip.start >= source_frames * .78 else "TITLE_CARD"
     face = False
     if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
@@ -100,7 +100,9 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
     rejected = getattr(analysis, "rejected", ())
     repairs = diagnostics.setdefault("footage_repairs", [])
     source_key = source_cache_key(movie.path, cache)
-    forced = forced or {}
+    forced = dict(forced or {})
+    invalid_candidates = diagnostics.setdefault("invalid_cached_candidates", [])
+    candidate_ranges = {(c.start, c.end) for c in analysis.candidates}
 
     def check(clip):
         key = clip.start, clip.end
@@ -114,7 +116,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
             if known:
                 screened[key] = known
             else:
-                saved = cache / f"footage-v4-{source_key}-{clip.start}-{clip.end}.json"
+                saved = cache / f"footage-v5-{source_key}-{clip.start}-{clip.end}.json"
                 if saved.is_file():
                     try:
                         screened[key] = json.loads(saved.read_text(encoding="ascii"))
@@ -127,6 +129,8 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                     # A validated result can be reused with any editorial workflow.
                     if measured not in {"DECODE_ERROR", "INCOMPLETE_SOURCE"}:
                         atomic_json(saved, measured)
+            if screened[key] and key in candidate_ranges:
+                invalid_candidates.append({"source_frames": list(key), "classification": screened[key]})
         return screened[key]
 
     ordered = not nonlinear and all(a.start <= b.start for a, b in zip(result, result[1:]))
@@ -235,11 +239,21 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
     while i < len(result):
         edit = result[i]
         progress(f"Checking selected source footage · {i + 1}/{len(result)}")
-        reason = next((risk for part in video_segments(edit, movie.fps) if (risk := check(part))), None)
-        if reason is None:
+        invalid = next(((part, risk) for part in video_segments(edit, movie.fps)
+                        if (risk := check(part))), None)
+        if invalid is None:
             i += 1
             continue
-        item = {"clip": i + 1, "rejected_source_frames": [edit.start, edit.end], "classification": reason}
+        part, reason = invalid
+        if reason in {"END_CREDITS", "TITLE_CARD", "PRODUCTION_LOGO", "ADVERTISEMENT", "TEST_PATTERN"}:
+            forced[part.start, part.end] = reason
+            # A shorter cut must not reintroduce part of the confirmed card.
+            for key in list(screened):
+                if key[0] < part.end and part.start < key[1]:
+                    del screened[key]
+        item = {"clip": i + 1, "rejected_source_frames": [part.start, part.end], "classification": reason,
+                "timeline_seconds": float(sum(c.frames for c in result[:i]) / movie.fps),
+                "source_seconds": float(part.start / movie.fps), "status": "unresolved"}
         repairs.append(item)
         if edit.highlight or edit.locked:
             raise ValueError(f"Clip {i + 1} contains {reason}. Replace this protected or legacy edit in Smart Editor.")
@@ -268,7 +282,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
             if pieces:
                 result[first:stop] = pieces
                 ranges = [[c.start, c.end] for c in pieces]
-                item.update(stage=stage, replacement_source_frames=ranges[0] if len(ranges) == 1 else ranges,
+                item.update(stage=stage, status="replaced", replacement_source_frames=ranges[0] if len(ranges) == 1 else ranges,
                             replaced_rows=[first + 1, stop])
                 i = first + len(pieces)
                 break
@@ -317,8 +331,10 @@ def decoded_source_checks(path, clock, intervals, diagnostics):
             evidence = [footage.observe(cv2.resize(frame[top:bottom, left:right], (320, 180))) for frame in data]
             # Require repeated structural evidence on movie picture. Single black frames
             # and transitions are handled separately by the full-frame FFmpeg pass.
-            if len(evidence) >= 2 and sum(frame.empty_matte_ink for frame in evidence) * 2 >= len(evidence):
-                raise DecodedFootageError(start, "TITLE_CARD",
+            category, _ = footage.classify(evidence, boundary=False,
+                                           tail=start >= clock.frames * .78, has_faces=False)
+            if category in {"TITLE_CARD", "END_CREDITS", "PRODUCTION_LOGO", "ADVERTISEMENT", "TEST_PATTERN"}:
+                raise DecodedFootageError(start, category,
                     f"Decoded MP4 contains text-only movie footage at {float(start / clock.fps):.3f} seconds.")
             count += len(evidence)
     diagnostics["decoded_source_samples"] = count

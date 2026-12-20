@@ -128,11 +128,11 @@ class ExportGuardTests(TestCase):
             rng = np.random.default_rng(44)
             black = np.zeros((180, 320, 3), dtype=np.uint8)
 
-            def lettering(rows):
+            def lettering(rows, color=(240, 240, 240)):
                 frame = black.copy()
                 for y, text in rows:
                     cv2.putText(frame, text, (24, y), cv2.FONT_HERSHEY_SIMPLEX, .65,
-                                (240, 240, 240), 2, cv2.LINE_AA)
+                                color, 2, cv2.LINE_AA)
                 return frame
 
             def picture(low, high):
@@ -145,7 +145,7 @@ class ExportGuardTests(TestCase):
             bad = [black, lettering([(90, "A Quiet Evening")]),
                    lettering([(75, "STUDIO NINE"), (115, "PICTURES PRESENTS")]),
                    lettering([(45, "Cast and Crew"), (80, "Direction by Alex"),
-                              (108, "Music by Sam"), (142, "Thank you")])]
+                              (108, "Music by Sam"), (142, "Thank you")], (0, 0, 230))]
             frames = [frame for card in bad for frame in (card, picture(55, 180))] + [dark, picture(70, 210)]
             raw = root / "plates.bgr"
             raw.write_bytes(b"".join(frame.tobytes() for frame in frames))

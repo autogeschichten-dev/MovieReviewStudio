@@ -18,7 +18,7 @@ from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlig
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-10"
+VERSION = "analysis-11"
 THUMBNAIL_VERSION = "analysis-6"
 
 
@@ -182,7 +182,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((HEIGHT, WIDTH, 3))
                 cuts = detector.process_frame(index, frame)
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                black = footage.blank(gray)
+                black = footage.blank(gray) and frame.max() < 82
                 if black and black_start is None:
                     black_start = index
                 elif not black and black_start is not None:
@@ -241,12 +241,12 @@ def recover_cached_picture(movie, scan, cache, progress):
 
     if scan.recovered or not scan.shot_starts:
         return scan
-    uncertain = {"UNCERTAIN", "TITLE_CARD", "END_CREDITS", "PRODUCTION_LOGO"}
+    uncertain = {"UNCERTAIN", "TITLE_CARD", "PRODUCTION_LOGO"}
     old = [row for row in scan.rejected if row["classification"] in uncertain
            and 0 < row["end"] - row["start"] <= int(5 * movie.fps)]
     if not old:
         return scan
-    report = cache / f"picture-recovery-398-{source_cache_key(movie.path, cache)}.json"
+    report = cache / f"picture-recovery-402-{source_cache_key(movie.path, cache)}.json"
     try:
         saved = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError):

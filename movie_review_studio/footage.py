@@ -59,7 +59,10 @@ def observe(frame):
     background = float(np.median(border))
     flat = np.mean(np.abs(gray.astype(np.int16) - background) < 20) > .72
     # Credit glyphs are small, high-contrast components aligned in rows.
-    mask = (gray > max(115, background + 55)).astype(np.uint8)
+    peak = frame.max(axis=2)
+    chroma = peak - frame.min(axis=2)
+    colored = (peak >= 82) & (chroma >= 45)
+    mask = ((gray > max(115, background + 55)) | colored).astype(np.uint8)
     _, _, components, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     rows = np.zeros(height, dtype=int)
     display_glyphs = []
@@ -95,7 +98,7 @@ def observe(frame):
             and np.mean(np.ptp(row, axis=1) > 100) > .45)
     # Check the dark field outside the lettering. A dark scene ordinarily has
     # structured intermediate tones there, even when it carries subtitles.
-    ink = (gray >= max(38, background + 25)).astype(np.uint8)
+    ink = ((gray >= max(38, background + 25)) | colored).astype(np.uint8)
     ink_ratio = float(ink.mean())
     spread = cv2.dilate(ink, np.ones((3, 3), dtype=np.uint8))
     field = gray[spread == 0]
@@ -106,7 +109,7 @@ def observe(frame):
     average = cv2.resize(gray.astype(np.float32) * visible_field, (12, 8), interpolation=cv2.INTER_AREA)
     blocks = (average / np.maximum(area, .01))[area > .85]
     structure = blocks.size >= 32 and np.percentile(blocks, 85) - np.percentile(blocks, 15) >= 12
-    matte = (not structure and background < 27 and .001 < ink_ratio < .14 and field.size > gray.size * .75
+    matte = (not structure and background < 27 and .001 < ink_ratio < .22 and field.size > gray.size * .58
              and float(field.std()) < 5.5 and float(np.percentile(field, 95)) < 30
              and (central or graphic or len(display_glyphs) >= 3 or len(centers) >= 2))
     return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic),
@@ -124,7 +127,7 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
     # visible scene structure even when no frontal face is detected.
     if sum(frame.scene_structure for frame in samples) * 2 >= len(samples):
         return "CLEAN_MOVIE_SCENE", "Active picture retains photographic structure outside lettering"
-    if not has_faces and sum(frame.empty_matte_ink for frame in samples) >= max(1, (len(samples) + 2) // 3):
+    if sum(frame.empty_matte_ink for frame in samples) >= max(1, (len(samples) + 2) // 3):
         if tail:
             return "END_CREDITS", "Isolated lettering over an empty active picture"
         if boundary:
