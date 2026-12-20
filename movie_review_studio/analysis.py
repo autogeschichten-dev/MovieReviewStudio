@@ -182,7 +182,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((HEIGHT, WIDTH, 3))
                 cuts = detector.process_frame(index, frame)
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                black = np.mean(gray < 17) > .985 and np.std(gray) < 8
+                black = footage.blank(gray)
                 if black and black_start is None:
                     black_start = index
                 elif not black and black_start is not None:

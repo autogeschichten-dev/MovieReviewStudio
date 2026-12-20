@@ -43,10 +43,18 @@ def active_picture(frames):
     return (left, top, w - right, h - bottom)
 
 
+def blank(gray):
+    """Allow low-key monochrome picture when large-scale detail survives the noise floor."""
+    if np.mean(gray < 17) <= .985 or np.std(gray) >= 8:
+        return False
+    blocks = cv2.resize(gray, (16, 9), interpolation=cv2.INTER_AREA)
+    return np.percentile(blocks, 90) - np.percentile(blocks, 10) < 7
+
+
 def observe(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    black = np.mean(gray < 17) > .985 and np.std(gray) < 8
+    black = blank(gray)
     border = np.r_[gray[:height // 10].ravel(), gray[-height // 10:].ravel()]
     background = float(np.median(border))
     flat = np.mean(np.abs(gray.astype(np.int16) - background) < 20) > .72

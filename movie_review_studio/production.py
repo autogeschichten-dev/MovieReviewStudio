@@ -74,7 +74,7 @@ def lookup(cache, key, **query):
     if not key.strip():
         raise ValueError("Set an OMDb API key to search. Manual editing is available.")
     stamp = sha256(dumps(query, sort_keys=True).encode()).hexdigest()
-    saved = cache / f"omdb-{stamp}.json"
+    saved = cache / f"omdb-v2-{stamp}.json"
     if saved.is_file():
         return loads(saved.read_text(encoding="utf-8"))
     result = json_request("https://www.omdbapi.com/?" + urlencode({"apikey": key.strip(), **query}))
@@ -111,23 +111,27 @@ def movie_details(cache, key, imdb_id):
              "synopsis": "Plot", "imdb_id": "imdbID"}
     fields = {name: found[field] for name, field in names.items()
               if found.get(field) and found[field] != "N/A"}
+    from .film_identity import validate
+    validate(dict(fields, type=found.get("Type", "movie")), {"imdb_id": imdb_id} if found.get("imdbID") else {})
     poster = lookup_poster(cache, found.get("Poster"))
     if poster:
         fields["poster"] = poster
     return fields
 
 
-def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=None, token=""):
+def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=None, token="", choices=False):
     """Enrich the selected film through an explicit external ID."""
     import re
 
     from .image_providers import tmdb_auth
     auth = tmdb_auth(key, token)
+    if imdb:
+        tmdb = ""
     if ((not imdb and not tmdb and (not title or not re.fullmatch(r"[0-9]{4}", year))) or (imdb and not re.fullmatch(r"tt\d{5,}", imdb))
             or (tmdb and not re.fullmatch(r"[0-9]+", tmdb))):
         raise ValueError("Enter a valid IMDb or TMDB ID, or confirm the title and four-digit release year.")
     stamp = sha256(dumps([imdb, tmdb, title, year]).encode()).hexdigest()
-    cache_path = cache / f"tmdb-movie-{stamp}.json"
+    cache_path = cache / f"tmdb-movie-v2-{stamp}.json"
     if cache_path.is_file():
         return loads(cache_path.read_text(encoding="utf-8"))
 
@@ -142,14 +146,16 @@ def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=N
         if imdb:
             found = request(f"find/{imdb}", external_source="imdb_id").get("movie_results", ())
         else:
-            from .image_research import normalize
+            from .film_identity import key as normalize
             found = [row for row in request("search/movie", query=title, year=year).get("results", ())
                      if row.get("release_date", "")[:4] == year and normalize(title) in
                      {normalize(row.get("title", "")), normalize(row.get("original_title", ""))}]
+        if choices and len(found) > 1:
+            return {"choices": found}
         if len(found) != 1:
             raise ValueError("TMDB did not return a unique film. Confirm title and year or enter its ID.")
         tmdb = str(found[0]["id"])
-    movie = request(f"movie/{tmdb}", append_to_response="credits,external_ids")
+    movie = request(f"movie/{tmdb}", append_to_response="credits,external_ids,alternative_titles")
     if str(movie.get("id")) != tmdb or imdb and movie.get("imdb_id") != imdb:
         raise ValueError("The TMDB film does not match the selected external IDs.")
     credits = movie.get("credits", {})
@@ -164,6 +170,11 @@ def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=N
         "genre": ", ".join(item["name"] for item in movie.get("genres", ())),
         "country": ", ".join(item["name"] for item in movie.get("production_countries", ())),
     }
+    if movie.get("runtime"):
+        values["runtime"] = f"{movie['runtime']} min"
+    values["aliases"] = [row["title"] for row in movie.get("alternative_titles", {}).get("titles", []) if row.get("title")]
+    from .film_identity import validate
+    validate(values, {"imdb_id": imdb, "title": title, "year": year})
     enriched = {name: value for name, value in values.items() if value}
     atomic_json(cache_path, enriched)
     return enriched

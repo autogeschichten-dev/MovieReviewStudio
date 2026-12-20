@@ -418,6 +418,11 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     def stage(message):
         diagnostics["stage"] = message
         progress(message)
+    movie = replace(movie, offset=analysis.offset)
+    if not preview:
+        stage("Validating selected source footage…")
+        clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
+                                     nonlinear=bool(visual and visual.get("enabled")), forced=_forced)
     from .editorial import plan, region, REGIONS
     if visual and visual.get("enabled") and not preview and not overlay_test:
         if not voice:
@@ -441,11 +446,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         graphic = graphic_for(movie, card, dimensions(movie, preview_quality))
         visible_frame(graphic, movie.fps, overlay_frames)
         diagnostics["film_overlay"] = {"start_frame": overlay_start, "frames": overlay_frames}
-    movie = replace(movie, offset=analysis.offset)
     if not preview:
-        stage("Validating selected source footage…")
-        clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
-                                     nonlinear=bool(visual and visual.get("enabled")), forced=_forced)
         if visual and visual.get("enabled"):
             from .model import adjacent_conflict
             entries = timeline_entries(clips, movie.fps)

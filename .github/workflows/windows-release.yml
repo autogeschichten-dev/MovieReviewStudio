@@ -2,6 +2,7 @@ name: Windows x64 package
 
 on:
   push:
+    branches: [fix/v4.0.1-stability]
     tags:
       - 'stage1-windows-v*'
       - 'stage2-windows-v*'
@@ -27,6 +28,16 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.4.10' && 60 || 45 }}
     steps:
+      # Use the verified v4 packaging profile for this branch, but check out
+      # the exact pushed SHA. A branch build only uploads an Actions artifact.
+      - name: Configure v4.0.1 candidate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/fix/v4.0.1-stability'
+        shell: bash
+        run: |
+          echo "RELEASE_TAG=stage3-windows-v4.0.0-release" >> "$GITHUB_ENV"
+          echo "REUSE_WINDOWS_MEDIA=true" >> "$GITHUB_ENV"
+          echo "REUSE_LAME_MEDIA=true" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=MovieReviewStudio-V4.0.1-Windows.zip" >> "$GITHUB_ENV"
       - name: Validate release tag
         shell: bash
         run: |
@@ -34,7 +45,7 @@ jobs:
           git check-ref-format "refs/tags/$RELEASE_TAG"
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -271,6 +282,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:

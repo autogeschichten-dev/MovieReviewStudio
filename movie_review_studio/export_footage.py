@@ -39,9 +39,14 @@ def inspect_fragment(movie, clip, source_frames, measurements=None):
         measurements.update(active_picture=[left, top, right, bottom],
                             sampled_frames=len(active[::step]), mean_luma=float(pixels[::step].mean()))
     for gray in pixels:
-        if np.mean(gray <= 14) >= .995 and np.std(gray) < 8:
+        if footage.blank(gray):
             return "BLACK_FRAME"
     evidence = [footage.observe(cv2.resize(frame, size)) for frame in active[::step]]
+    # Cuts can straddle a title card for less than the normal sampling period.
+    for index in {0, len(active) - 1}:
+        sample = footage.observe(cv2.resize(active[index], size))
+        if sample.empty_matte_ink and sample.central_text:
+            return "END_CREDITS" if clip.start >= source_frames * .78 else "TITLE_CARD"
     face = False
     if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
         detector = face_detector()
@@ -74,7 +79,7 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
             if known:
                 screened[key] = known
             else:
-                saved = cache / f"footage-v3-{source_key}-{clip.start}-{clip.end}.json"
+                saved = cache / f"footage-v4-{source_key}-{clip.start}-{clip.end}.json"
                 if saved.is_file():
                     try:
                         screened[key] = json.loads(saved.read_text(encoding="ascii"))
@@ -88,44 +93,155 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                     atomic_json(saved, measured)
         return screened[key]
 
-    for i, edit in enumerate(result):
+    from .analysis import recover_cached_picture
+    from .model import adjacent_conflict
+
+    ordered = not nonlinear and all(a.start <= b.start for a, b in zip(result, result[1:]))
+    expanded = False
+    fragments = {}
+
+    def search(first, stop, split, wide=False):
+        """Replace a homogeneous audio interval, counting only integer source frames."""
+        edit = result[first]
+        total = sum(c.frames for c in result[first:stop])
+        before, after = result[:first], result[stop:]
+        used = [p for c in before + after for p in video_segments(c, movie.fps)]
+        left = before[-1] if before else None
+        right = after[0] if after else None
+        lo = left.end if ordered and left else 0
+        hi = right.start if ordered and right else analysis.frames
+        pool = sorted((c for c in analysis.candidates if not (c.production_card or c.gap or c.highlight)
+                       and c.start < hi and c.end > lo and c.shot is not None),
+                      key=lambda c: (c.shot != edit.shot, abs(c.start - edit.start), -c.score))
+        minimum = max(1, round(.4 * movie.fps))
+        # Exact fits get the entire pool. Bound combinatorial retries separately.
+        budget = max(512, 2 * len(pool)) if not split else 512
+        initial = budget
+        maximum = int(5 * movie.fps)
+
+        def assemble(chain, remaining):
+            nonlocal budget
+            previous = chain[-1] if chain else left
+            for candidate in pool:
+                if budget <= 0:
+                    return
+                if ordered and previous and candidate.end <= previous.end:
+                    continue
+                size = min(candidate.frames, remaining, maximum)
+                sizes = [size]
+                if split and len(chain) < 5 and remaining >= 2 * minimum:
+                    sizes.extend([min(size, remaining - minimum), min(size, remaining // 2)])
+                for count in dict.fromkeys(sizes):
+                    tail = remaining - count
+                    if count <= 0 or tail and (not split or len(chain) >= 5 or min(tail, count) < minimum):
+                        continue
+                    starts = [candidate.start, candidate.end - count]
+                    if wide:
+                        from math import ceil
+                        distance = ceil(max(5, min_gap) * movie.fps)
+                        starts.append(candidate.start + (candidate.frames - count) // 2)
+                        for neighbor in (previous, right):
+                            if neighbor:
+                                starts.extend([neighbor.end + distance, neighbor.start - distance - count])
+                    for start in dict.fromkeys(starts):
+                        end = start + count
+                        if start < candidate.start or end > candidate.end:
+                            continue
+                        if start < lo or end > hi or ordered and previous and start < previous.end:
+                            continue
+                        cut = replace(candidate, start=start, end=end, role=edit.role,
+                                      original=edit.original, muted=edit.muted)
+                        if any(overlaps(cut, old) for old in used) or any(overlaps(cut, old) for old in chain):
+                            continue
+                        # Check cheap geometric constraints before decoding a trimmed candidate.
+                        neighbors = [n for n in (previous, right if not tail else None) if n]
+                        if any(adjacent_conflict(n, replace(cut, first=(), last=(), samples=()),
+                                                 movie.fps, min_gap) for n in neighbors):
+                            continue
+                        if budget <= 0:
+                            return
+                        budget -= 1
+                        if (initial - budget) % 50 == 0:
+                            progress(f"Checking repair alternatives · {initial - budget} tried")
+                        if check(cut):
+                            continue
+                        if count != candidate.frames:
+                            try:
+                                if (start, end) not in fragments:
+                                    fragments[start, end] = source_fragment(movie, analysis, start, end, cache)
+                                fragment = fragments[start, end]
+                            except (ValueError, RuntimeError):
+                                continue
+                            cut = replace(fragment, role=edit.role, original=edit.original, muted=edit.muted)
+                        if previous and adjacent_conflict(previous, cut, movie.fps, min_gap):
+                            continue
+                        pieces = chain + [cut]
+                        if tail:
+                            found = assemble(pieces, tail)
+                            if found:
+                                return found
+                        else:
+                            try:
+                                validate(before + pieces + after, movie.fps, analysis.frames,
+                                         has_audio=movie.has_audio, min_gap=min_gap)
+                            except ValueError:
+                                continue
+                            return pieces
+        found = assemble([], total)
+        if budget <= 0:
+            diagnostics["repair_budget_exhausted"] = True
+        return found
+
+    i = 0
+    while i < len(result):
+        edit = result[i]
         progress(f"Checking selected source footage · {i + 1}/{len(result)}")
         reason = next((risk for part in video_segments(edit, movie.fps) if (risk := check(part))), None)
         if reason is None:
+            i += 1
             continue
         item = {"clip": i + 1, "rejected_source_frames": [edit.start, edit.end], "classification": reason}
         repairs.append(item)
         if edit.highlight or edit.locked:
-            raise ValueError(f"Clip {i + 1} contains {reason.lower().replace('_', ' ')}. Replace this protected "
-                             "or legacy edit in Smart Editor before exporting.")
-        other = [clip for index, clip in enumerate(result) if index != i]
-        ordered = not nonlinear and all(a.start <= b.start for a, b in zip(result, result[1:]))
-        lo = other[i-1].end if ordered and i else 0
-        hi = other[i].start if ordered and i < len(other) else analysis.frames
-        candidates = sorted(
-            (c for c in analysis.candidates if c.frames >= edit.frames and not c.production_card
-             and c.start >= lo and c.start + edit.frames <= hi),
-            key=lambda c: (c.shot != edit.shot, abs(c.start - edit.start), -c.score))
-        for candidate in candidates:
-            cut = replace(candidate, end=candidate.start + edit.frames)
-            if any(overlaps(cut, old) for old in other) or check(cut):
-                continue
-            if cut.end < candidate.end:
-                cut = source_fragment(movie, analysis, cut.start, cut.end, cache)
-            cut = replace(cut, role=edit.role, original=edit.original, muted=edit.muted)
-            proposed = [*result[:i], cut, *result[i+1:]]
-            try:
-                validate(proposed, movie.fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
-            except ValueError:
-                continue
-            result[i] = cut
-            item["replacement_source_frames"] = [cut.start, cut.end]
-            break
+            raise ValueError(f"Clip {i + 1} contains {reason}. Replace this protected or legacy edit in Smart Editor.")
+        windows = [(i, i + 1)]
+        for neighbor in (i - 1, i + 1):
+            if 0 <= neighbor < len(result):
+                old = result[neighbor]
+                if not (old.locked or old.highlight or old.gap or old.movie_audio or edit.movie_audio) and (
+                        old.role, old.muted) == (edit.role, edit.muted):
+                    windows.append((min(i, neighbor), max(i, neighbor) + 1))
+        if 0 < i < len(result) - 1 and len(windows) == 3:
+            windows.append((i - 1, i + 2))
+        attempts = [("single", *windows[0], False), ("split", *windows[0], True)]
+        attempts.extend(("local", a, b, True) for a, b in windows[1:])
+        attempts.extend(("expanded", a, b, True) for a, b in windows)
+        for stage, first, stop, split in attempts:
+            if stage == "expanded" and not expanded:
+                analysis = recover_cached_picture(movie, analysis, cache, progress)
+                rejected = analysis.rejected
+                for key in list(screened):
+                    if screened[key] and any(c.start <= key[0] and c.end >= key[1]
+                                              for c in analysis.candidates if c.start in analysis.recovered):
+                        del screened[key]
+                expanded = True
+            pieces = search(first, stop, split, stage == "expanded")
+            if pieces:
+                result[first:stop] = pieces
+                ranges = [[c.start, c.end] for c in pieces]
+                item.update(stage=stage, replacement_source_frames=ranges[0] if len(ranges) == 1 else ranges,
+                            replaced_rows=[first + 1, stop])
+                i = first + len(pieces)
+                break
         else:
-            raise ValueError(f"Clip {i + 1} contains {reason.lower().replace('_', ' ')}. No clean replacement "
-                             f"of {float(Fraction(edit.frames) / movie.fps):.3f} seconds fits its neighbors. "
-                             "Select another scene or regenerate the montage.")
+            limit = " Search budget reached." if diagnostics.get("repair_budget_exhausted") else ""
+            raise ValueError(f"Clip {i + 1} contains {reason}. Cannot place {edit.frames} frames from "
+                             f"{len(analysis.candidates)} candidates after split, local and expanded searches "
+                             f"with {min_gap}s separation. Checked {len(screened)} ranges.{limit} "
+                             "Review source limits and protected neighbors in Smart Editor.")
     diagnostics["footage_source_fragments_checked"] = len(screened)
+    if repairs:
+        validate(result, movie.fps, analysis.frames, has_audio=movie.has_audio, min_gap=min_gap)
     return result
 
 

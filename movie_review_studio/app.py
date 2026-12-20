@@ -33,6 +33,7 @@ from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
                     timeline_entries, timeline_validation_report, validate)
 from .motion import FilmGraphic, font_families, picture_insets
+from . import film_identity
 from .render import DEFAULT_QUALITY, QUALITY, Mix, dimensions, render, render_selection
 from .smart import AudioEvidence, LocalWhisper, assemble, audio_evidence, suggest_highlights
 from .voice_manager import VoiceManager
@@ -145,6 +146,7 @@ class Studio(QMainWindow):
         self.movie_range = None
         self.scrub_graphic = None
         font_families()
+        self.failed_picture = None
         self.movie = self.analysis = self.source_key = self.source_sha256 = None
         self.voice = self.music = None
         self.duration_mode = "auto"
@@ -274,6 +276,7 @@ class Studio(QMainWindow):
         self.recovery_status = QLabel()
         self.recovery_status.setWordWrap(True)
         recovery.addWidget(self.recovery_status, 1)
+        recovery.addWidget(self.button("Repair Failed Clips", self.repair_failed_clips))
         recovery.addWidget(self.button("Retry failed chapter", lambda: self.retry_ai(True)))
         recovery.addWidget(self.button("Resume AI Review", lambda: self.retry_ai(False)))
         recovery.addWidget(self.button("Open diagnostic report", self.open_ai_report))
@@ -506,17 +509,21 @@ class Studio(QMainWindow):
 
         form.addRow(self.button("Test TMDB Connection", lambda: test_provider("TMDB")))
         form.addRow(self.button("Test OMDb Connection", lambda: test_provider("OMDb")))
-        looked_up = False
+        loaded = {}
+        if not fields["title"].text():
+            fields["title"].setText(self.title.text())
+        if not fields["year"].text() and self.year.value():
+            fields["year"].setText(str(self.year.value()))
 
-        def lookup_tmdb():
+        def lookup_tmdb(selected=""):
             imdb = fields["imdb_id"].text().strip()
-            tmdb = fields["tmdb_id"].text().strip()
+            tmdb = selected or fields["tmdb_id"].text().strip()
             from .image_providers import request_json
             api_key, token = tmdb_key.text(), tmdb_token.text().strip()
             title, year = fields["title"].text().strip(), fields["year"].text().strip()
             self.background("Loading film information by external ID…",
                             lambda _: production.tmdb_details(self.cache, api_key, imdb=imdb, tmdb=tmdb,
-                                                              title=title, year=year, requester=request_json, token=token), populate)
+                                                              title=title, year=year, requester=request_json, token=token, choices=True), populate)
         form.addRow("Poster", poster)
 
         def pick_poster():
@@ -525,18 +532,26 @@ class Studio(QMainWindow):
                 poster.setText(name)
 
         def populate(data):
-            nonlocal looked_up
-            if dialog.isVisible():
-                looked_up = True
-                previous_imdb = fields["imdb_id"].text().strip()
-                if previous_imdb and data.get("imdb_id") and previous_imdb != data["imdb_id"]:
-                    for field in ("tmdb_id", "locations", "characters", "original_title", "original_language"):
-                        fields[field].clear()
-                for name, value in data.items():
-                    if name in fields:
-                        fields[name].setText(value)
-                if data.get("poster"):
-                    poster.setText(data["poster"])
+            if not dialog.isVisible():
+                return
+            if "choices" in data:
+                rows = data["choices"]
+                labels = [f"{r.get('title', '')} ({r.get('release_date', '')}) · TMDB {r['id']}" for r in rows]
+                choice, ok = QInputDialog.getItem(dialog, "Choose film", "Film", labels, editable=False)
+                if ok:
+                    lookup_tmdb(str(rows[labels.index(choice)]["id"]))
+                return
+            previous = values()
+            film_identity.validate(data, previous, self.movie.duration if self.movie else 0)
+            summary = " · ".join(data.get(name) or "unknown" for name in
+                                 ("title", "year", "director", "runtime", "imdb_id"))
+            if QMessageBox.question(dialog, "Confirm film", f"{summary}\nUse this record and replace the displayed metadata?") != QMessageBox.StandardButton.Yes:
+                return
+            loaded.clear()
+            loaded.update(data)
+            for name, field in fields.items():
+                field.setText(data.get(name, ""))
+            poster.setText(data.get("poster", ""))
 
         def lookup():
             query = fields["title"].text().strip()
@@ -554,7 +569,7 @@ class Studio(QMainWindow):
             def results(data):
                 if not dialog.isVisible():
                     return
-                choices = data.get("Search", [])
+                choices = [row for row in data.get("Search", []) if row.get("Type", "movie") == "movie"]
                 if not choices:
                     self.error(data.get("Error", "No films match this title and year."))
                     return
@@ -632,13 +647,18 @@ class Studio(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         outer.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.record_edit()
             updated = values()
-            if not looked_up and any(updated.get(field, "") != self.film_card.get(field, "")
-                                     for field in ("title", "year")):
-                for field in ("imdb_id", "tmdb_id"):
-                    if updated.get(field) == self.film_card.get(field):
-                        updated[field] = ""
+            updated["imdb_id"] = updated["imdb_id"].lower()
+            old = self.film_card
+            if not loaded or any(updated[k] != loaded.get(k, "") for k in ("title", "year", "imdb_id", "tmdb_id")):
+                updated = film_identity.change_card(loaded or old, updated)
+                if any(old.get(k) and old.get(k) != updated.get(k) for k in metadata_fields):
+                    if QMessageBox.question(self, "Change film information",
+                                            "Replace the saved film metadata with these edits?") != QMessageBox.StandardButton.Yes:
+                        return
+            if updated["imdb_id"] and not re.fullmatch(r"tt[0-9]{5,}", updated["imdb_id"]):
+                raise ValueError("Enter a valid IMDb ID.")
+            self.record_edit()
             self.film_card = updated
             self.sync_film_identity()
             credentials.save("omdb_key", key.text())
@@ -1804,6 +1824,7 @@ class Studio(QMainWindow):
         layout.addLayout(settings)
         self.export_button = self.button("Export MP4", self.export)
         self.export_button.setObjectName("primary")
+        layout.addWidget(self.button("Repair Failed Clips", self.repair_failed_clips))
         layout.addWidget(self.export_button)
         self.publication_status = QLabel()
         self.publication_status.setWordWrap(True)
@@ -1992,7 +2013,10 @@ class Studio(QMainWindow):
         self.undo_stack.clear()
         self.redo_stack.clear()
         if changed_source and not self.film_card.get("title") and (not first_source or not self.title.text()):
-            self.title.setText((self.movie.original_path or self.movie.path).stem)
+            title, year = film_identity.filename((self.movie.original_path or self.movie.path).stem)
+            self.title.setText(title)
+            self.year.setValue(int(year or 0))
+            self.film_card.update(title=title, year=year)
         self.sync_film_identity()
         self.source_playback = False
         self.invalidate_preview()
@@ -2437,10 +2461,44 @@ class Studio(QMainWindow):
         if has_picture_gap(clips):
             return clips
         report = {}
-        picture = repair(replace(movie, offset=analysis.offset), analysis, clips, self.cache, gap, report,
-                         progress, nonlinear=self.visual.get("enabled", False))
-        self.record_session(stage="source footage screening", **report)
+        try:
+            picture = repair(replace(movie, offset=analysis.offset), analysis, clips, self.cache, gap, report,
+                             progress, nonlinear=self.visual.get("enabled", False))
+        except ValueError:
+            self.failed_picture = (self.project_id, self.source_key, analysis, list(clips))
+            raise
+        finally:
+            self.record_session(stage="source footage screening", **report)
+        self.failed_picture = None
         return picture
+
+    def repair_failed_clips(self):
+        self.require_movie()
+        pending = self.failed_picture
+        analysis, clips = self.analysis, self.clips[:]
+        if not clips and pending and pending[:2] == (self.project_id, self.source_key):
+            analysis, clips = pending[2:]
+        if not analysis or not clips:
+            raise ValueError("No cached timeline to repair. Open the affected project first.")
+        if has_picture_gap(clips):
+            raise ValueError("Fill unresolved picture gaps in Smart Editor before checking footage.")
+        gap = self.source_gap.value()
+        synchronized = self.voice_sync_valid()
+
+        def apply(result):
+            if result == self.clips:
+                self.statusBar().showMessage("All selected source clips passed inspection.")
+                return
+            self.record_edit()
+            self.analysis, self.clips = analysis, result
+            if synchronized:
+                self.voice_sync = dict(self.voice_sync, stamp=self.voice_edit_stamp())
+            self.invalidate_preview()
+            self.refresh()
+            self.statusBar().showMessage("Repaired footage using cached analysis. Timeline duration preserved.")
+
+        self.background("Repairing selected footage…",
+                        lambda progress: self.screen_picture(self.movie, analysis, clips, gap, progress), apply)
 
     def native_reserve(self):
         config = self.cinema_settings
@@ -2560,6 +2618,7 @@ class Studio(QMainWindow):
              self.branding, self.film_card, self.visual) = source.pop()
             self.waves.update({key: waves[key] for key in ("voice", "music")})
             self.sync_mix()
+            self.sync_film_identity()
             self.invalidate_preview()
             self.refresh()
 
@@ -3310,7 +3369,13 @@ class Studio(QMainWindow):
         year = str(self.year.value()) if self.year.value() else ""
         current = self.film_card
         if (title, year) != (current.get("title", ""), current.get("year", "")):
-            self.film_card = dict(current, title=title, year=year, imdb_id="", tmdb_id="")
+            if current.get("imdb_id") or current.get("tmdb_id") or current.get("director"):
+                if QMessageBox.question(self, "Change film identity",
+                        "Clear the saved film metadata and poster for the new title or year?") != QMessageBox.StandardButton.Yes:
+                    self.title.setText(current.get("title", ""))
+                    self.year.setValue(int(current.get("year") or 0) if str(current.get("year", "")).isdigit() else 0)
+                    return
+            self.film_card = film_identity.change_card(current, dict(current, title=title, year=year))
             self.invalidate_preview()
 
     def sync_film_identity(self):

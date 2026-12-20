@@ -149,7 +149,7 @@ def research(cache, card, cues, assets, search, progress, *, missing_only=False,
     pending.sort(key=lambda query: ((query.category, query.subject) in completed, rank.get(query.category, 3)))
     if missing_only:
         pending = [query for query in pending if (query.category, query.subject) not in completed]
-    scope = sha256(json.dumps([identity_key(card), sorted((k, str(v)) for k, v in card.items()
+    scope = sha256(json.dumps(["verified-v2", identity_key(card), sorted((k, str(v)) for k, v in card.items()
                     if k in {"title", "original_title", "year", "director", "cast", "locations"})]).encode()).hexdigest()
     for number, query in enumerate(pending, 1):
         progress(f"Researching {query.category} · {number}/{len(pending)}")
