@@ -79,6 +79,7 @@ class ExportClockTests(TestCase):
             with patch.object(render, "dimensions", return_value=(128, 72)):
                 render.render_branding(movie, source, count, True, brand)
             self.assertEqual(frame_clock(inspect(brand)), (count, 0.0))
+            self.assertEqual(footage.decoded_black(brand, movie.fps, count), [])
             clock = RenderClock(movie.fps, count)
             muxed = root / "muxed.mp4"
             ffmpeg("-i", str(brand), "-f", "lavfi", "-i", f"sine=f=500:r={RATE}", "-c:v", "copy",

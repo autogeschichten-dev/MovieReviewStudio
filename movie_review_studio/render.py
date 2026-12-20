@@ -313,7 +313,7 @@ def render_branding(movie, path, frames, preview, destination, *, lossless=False
     lead = max(0, round(stem.offset * movie.fps))
     vf = (f"setpts=PTS-STARTPTS,fps={movie.fps}:round=up:eof_action=pass,scale='max(2,trunc(min({width},{height}*dar)/2)*2)':"
           f"'max(2,trunc(min({height},{width}/dar)/2)*2)':flags=lanczos,setsar=1,"
-          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=start={lead}:stop={frames},"
+          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={frames},"
           f"setpts=N*{movie.fps.denominator}/{movie.fps.numerator}/TB")
     ffmpeg("-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(frames),
            "-r", str(movie.fps), "-fps_mode", "cfr", "-c:v", "libx264", "-threads", "3", "-preset", "ultrafast" if preview else "fast",
