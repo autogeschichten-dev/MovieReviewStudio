@@ -124,10 +124,10 @@ def tmdb_images(cache, film, key, *, probe=False, token=""):
     details = production.tmdb_details(cache, key, imdb=film.get("imdb_id", ""), tmdb=film.get("tmdb_id", ""),
                                       title=film.get("title", ""), year=image_research.release_year(film),
                                       requester=request_json, token=token)
-    if (image_research.release_year(details) != image_research.release_year(film)
-            or not ({image_research.normalize(film.get(name, "")) for name in ("title", "original_title")}
-                    & {image_research.normalize(details.get(name, "")) for name in ("title", "original_title")} - {""})):
-        raise ValueError("The TMDB record does not match the saved film title and release year.")
+    from .film_identity import validate
+    if image_research.release_year(details) != image_research.release_year(film):
+        raise ValueError("The TMDB record does not match the saved release year.")
+    validate(details, film)
     movie_id = details["tmdb_id"]
     url = f"https://api.themoviedb.org/3/movie/{movie_id}/images?" + urlencode(params)
     data = request_json(url, bearer=token) if token else request_json(url)

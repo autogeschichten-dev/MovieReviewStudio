@@ -421,8 +421,10 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
     movie = replace(movie, offset=analysis.offset)
     if not preview:
         stage("Validating selected source footage…")
+        original = clips
         clips = export_footage.repair(movie, analysis, clips, cache, min_gap, diagnostics, progress,
                                      nonlinear=bool(visual and visual.get("enabled")), forced=_forced)
+        sections = export_footage.relink_sections(sections, original, clips)
     from .editorial import plan, region, REGIONS
     if visual and visual.get("enabled") and not preview and not overlay_test:
         if not voice:

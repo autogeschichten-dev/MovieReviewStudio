@@ -1,5 +1,7 @@
 """Verify the exact source frames used by the renderer, including saved edits."""
+from bisect import bisect_left
 from dataclasses import replace
+from math import ceil
 from fractions import Fraction
 import json
 from functools import lru_cache
@@ -8,9 +10,9 @@ import cv2
 import numpy as np
 
 from . import footage
-from .analysis import source_fragment
+from .analysis import recover_cached_picture, source_fragment
 from .media import ffmpeg, source_cache_key, video_seek
-from .model import overlaps, validate, video_segments
+from .model import adjacent_conflict, overlaps, validate, video_segments
 
 
 @lru_cache(maxsize=1)
@@ -59,6 +61,39 @@ def inspect_fragment(movie, clip, source_frames, measurements=None):
     return None if category == "CLEAN_MOVIE_SCENE" else category
 
 
+def relink_sections(sections, original, repaired):
+    """Keep narration links on the same timeline frames after a source substitution."""
+    if not sections or original == repaired:
+        return sections
+    # These edits keep protected groups intact. Use top-level frame intervals.
+    owners = {(a, b): section.id for section in sections for a, b, _ in section.evidence}
+    links = {}
+    cursor = 0
+    for clip in original:
+        links[cursor] = (clip.start, clip.end)
+        cursor += clip.frames
+    starts = list(links)
+    replacements = {}
+    cursor = 0
+    for clip in repaired:
+        index = bisect_left(starts, cursor + clip.frames // 2 + 1) - 1
+        source = links[starts[index]]
+        if source in owners:
+            replacements.setdefault(source, []).append((clip.start, clip.end))
+        cursor += clip.frames
+    result = []
+    for section in sections:
+        evidence = []
+        for a, b, text in section.evidence:
+            if (a, b) not in links.values():
+                evidence.append((a, b, text))
+            for interval in replacements.get((a, b), ()):
+                label = text if interval == (a, b) else "Picture linked to this narration section"
+                evidence.append((*interval, label))
+        result.append(replace(section, evidence=tuple(evidence)))
+    return result
+
+
 def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, nonlinear=False, forced=None):
     result = list(clips)
     screened = {}
@@ -90,11 +125,9 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                     measured = inspect_fragment(movie, clip, analysis.frames)
                     screened[key] = measured
                     # A validated result can be reused with any editorial workflow.
-                    atomic_json(saved, measured)
+                    if measured not in {"DECODE_ERROR", "INCOMPLETE_SOURCE"}:
+                        atomic_json(saved, measured)
         return screened[key]
-
-    from .analysis import recover_cached_picture
-    from .model import adjacent_conflict
 
     ordered = not nonlinear and all(a.start <= b.start for a, b in zip(result, result[1:]))
     expanded = False
@@ -105,7 +138,12 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
         edit = result[first]
         total = sum(c.frames for c in result[first:stop])
         before, after = result[:first], result[stop:]
-        used = [p for c in before + after for p in video_segments(c, movie.fps)]
+        used = sorted((p.start, p.end) for c in before + after for p in video_segments(c, movie.fps))
+        # Production audio has a maximum of three physical cuts per named group.
+        named = edit.role in {"Opening", "Ending"} or edit.role.startswith("Highlight ")
+        siblings = sum(c.movie_audio and c.role == edit.role for c in before + after)
+        limit = max(1, 3 - siblings) if edit.movie_audio and named else 6
+        distance = ceil(max(5, min_gap) * movie.fps)
         left = before[-1] if before else None
         right = after[0] if after else None
         lo = left.end if ordered and left else 0
@@ -129,16 +167,14 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                     continue
                 size = min(candidate.frames, remaining, maximum)
                 sizes = [size]
-                if split and len(chain) < 5 and remaining >= 2 * minimum:
+                if split and len(chain) + 1 < limit and remaining >= 2 * minimum:
                     sizes.extend([min(size, remaining - minimum), min(size, remaining // 2)])
                 for count in dict.fromkeys(sizes):
                     tail = remaining - count
-                    if count <= 0 or tail and (not split or len(chain) >= 5 or min(tail, count) < minimum):
+                    if count <= 0 or tail and (not split or len(chain) + 1 >= limit or min(tail, count) < minimum):
                         continue
                     starts = [candidate.start, candidate.end - count]
                     if wide:
-                        from math import ceil
-                        distance = ceil(max(5, min_gap) * movie.fps)
                         starts.append(candidate.start + (candidate.frames - count) // 2)
                         for neighbor in (previous, right):
                             if neighbor:
@@ -151,7 +187,8 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                             continue
                         cut = replace(candidate, start=start, end=end, role=edit.role,
                                       original=edit.original, muted=edit.muted)
-                        if any(overlaps(cut, old) for old in used) or any(overlaps(cut, old) for old in chain):
+                        pos = bisect_left(used, (end,))
+                        if (pos and used[pos - 1][1] > start) or any(overlaps(cut, old) for old in chain):
                             continue
                         # Check cheap geometric constraints before decoding a trimmed candidate.
                         neighbors = [n for n in (previous, right if not tail else None) if n]
@@ -181,6 +218,8 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
                             if found:
                                 return found
                         else:
+                            if edit.movie_audio and len(pieces) < stop - first:
+                                continue
                             try:
                                 validate(before + pieces + after, movie.fps, analysis.frames,
                                          has_audio=movie.has_audio, min_gap=min_gap)
@@ -208,8 +247,8 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
         for neighbor in (i - 1, i + 1):
             if 0 <= neighbor < len(result):
                 old = result[neighbor]
-                if not (old.locked or old.highlight or old.gap or old.movie_audio or edit.movie_audio) and (
-                        old.role, old.muted) == (edit.role, edit.muted):
+                if not (old.locked or old.highlight or old.gap) and (
+                        old.role, old.muted, old.original) == (edit.role, edit.muted, edit.original):
                     windows.append((min(i, neighbor), max(i, neighbor) + 1))
         if 0 < i < len(result) - 1 and len(windows) == 3:
             windows.append((i - 1, i + 2))

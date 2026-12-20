@@ -147,9 +147,12 @@ def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=N
             found = request(f"find/{imdb}", external_source="imdb_id").get("movie_results", ())
         else:
             from .film_identity import key as normalize
-            found = [row for row in request("search/movie", query=title, year=year).get("results", ())
-                     if row.get("release_date", "")[:4] == year and normalize(title) in
-                     {normalize(row.get("title", "")), normalize(row.get("original_title", ""))}]
+            by_year = [row for row in request("search/movie", query=title, year=year).get("results", ())
+                       if row.get("release_date", "")[:4] == year]
+            # TMDB sometimes returns only a localized title in the search list.
+            # Verify alternative titles from the full record before accepting it.
+            found = [row for row in by_year if normalize(title) in
+                     {normalize(row.get("title", "")), normalize(row.get("original_title", ""))}] or by_year
         if choices and len(found) > 1:
             return {"choices": found}
         if len(found) != 1:

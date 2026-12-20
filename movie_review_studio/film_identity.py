@@ -25,7 +25,7 @@ def filename(stem):
     title = text[:year.start()] if year else text
     title = re.split(r"(?i)\b(?:[48]k|(?:480|576|720|1080|2160)[pi]|web[ -]?(?:dl|rip)|blu[ -]?ray|"
                      r"b[dr]rip|dvdrip|[xh] ?26[45]|hevc|remux|hdr10?|aac|dts|yify|yts)\b", title)[0]
-    return title.strip(" -()[]{}"), year[1] if year else ""
+    return title.strip(" -()[]{}") or text, year[1] if year else ""
 
 
 def minutes(value):
@@ -63,6 +63,10 @@ def change_card(old, new):
     if not changed:
         return new
     result = new.copy()
+    # Adding an identifier for an already confirmed record is enrichment.
+    if (old.get("imdb_id") and old.get("imdb_id") == new.get("imdb_id")
+            and all(old.get(k) == new.get(k) for k in ("title", "year"))):
+        return result
     for field in (set(FIELDS) | set(RESEARCH_FIELDS) | {"poster"}) - {"title", "year"}:
         if new.get(field) == old.get(field):
             result[field] = ""

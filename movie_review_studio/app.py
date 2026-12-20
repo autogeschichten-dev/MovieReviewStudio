@@ -34,6 +34,7 @@ from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_
                     timeline_entries, timeline_validation_report, validate)
 from .motion import FilmGraphic, font_families, picture_insets
 from . import film_identity
+from .export_footage import relink_sections
 from .render import DEFAULT_QUALITY, QUALITY, Mix, dimensions, render, render_selection
 from .smart import AudioEvidence, LocalWhisper, assemble, audio_evidence, suggest_highlights
 from .voice_manager import VoiceManager
@@ -516,7 +517,7 @@ class Studio(QMainWindow):
             fields["year"].setText(str(self.year.value()))
 
         def lookup_tmdb(selected=""):
-            imdb = fields["imdb_id"].text().strip()
+            imdb = fields["imdb_id"].text().strip().lower()
             tmdb = selected or fields["tmdb_id"].text().strip()
             from .image_providers import request_json
             api_key, token = tmdb_key.text(), tmdb_token.text().strip()
@@ -548,14 +549,18 @@ class Studio(QMainWindow):
             if QMessageBox.question(dialog, "Confirm film", f"{summary}\nUse this record and replace the displayed metadata?") != QMessageBox.StandardButton.Yes:
                 return
             loaded.clear()
+            same_record = any(data.get(k) and data[k] == self.film_card.get(k)
+                              for k in ("imdb_id", "tmdb_id"))
+            if same_record:
+                loaded.update(previous)
             loaded.update(data)
             for name, field in fields.items():
-                field.setText(data.get(name, ""))
-            poster.setText(data.get("poster", ""))
+                field.setText(loaded.get(name, ""))
+            poster.setText(loaded.get("poster", ""))
 
         def lookup():
             query = fields["title"].text().strip()
-            imdb = fields["imdb_id"].text().strip()
+            imdb = fields["imdb_id"].text().strip().lower()
             if imdb:
                 api_key = key.text()
                 self.background("Loading film information by IMDb ID…",
@@ -658,9 +663,12 @@ class Studio(QMainWindow):
                         return
             if updated["imdb_id"] and not re.fullmatch(r"tt[0-9]{5,}", updated["imdb_id"]):
                 raise ValueError("Enter a valid IMDb ID.")
+            if self.movie and updated["runtime"] and updated["runtime"] != old.get("runtime"):
+                film_identity.validate({"runtime": updated["runtime"]}, {}, self.movie.duration)
             self.record_edit()
             self.film_card = updated
-            self.sync_film_identity()
+            self.title.setText(updated["title"])
+            self.year.setValue(int(updated["year"]) if re.fullmatch(r"[0-9]{4}", updated["year"]) else 0)
             credentials.save("omdb_key", key.text())
             credentials.save("tmdb_key", tmdb_key.text())
             credentials.save("tmdb_token", tmdb_token.text())
@@ -1415,7 +1423,9 @@ class Studio(QMainWindow):
                     logging.warning("The completed review was retained after a text model unload error.", exc_info=True)
             settings = dict(self.cinema_settings, omit_auto_audio=not include_highlights)
             clips = self.recover_opening(clips, analysis, settings, min_gap, progress)
+            original = clips
             clips = self.screen_picture(self.movie, analysis, clips, min_gap, progress)
+            script = relink_sections(script, original, clips)
             clips = adaptive.native_audio(clips, settings, self.movie.has_audio, self.movie.fps, min_gap)
             clips = self.editorial_order(clips, self.movie, analysis, min_gap, script)
             return analysis, audio, clips, script, failed_observations, dialogue_status
@@ -1968,8 +1978,8 @@ class Studio(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Import movie", "", "Movies (*.mp4 *.mkv *.mov)")
         if not path:
             return
-        if (self.clips or self.highlights) and QMessageBox.question(
-            self, "Replace movie", "Importing a different movie clears the current cuts and highlights. Continue?"
+        if (self.clips or self.highlights or self.movie and self.film_card.get("title")) and QMessageBox.question(
+            self, "Replace movie", "Importing a different movie clears the current cuts, highlights and film information. Continue?"
         ) != QMessageBox.StandardButton.Yes:
             return
         def load(progress):
@@ -2229,7 +2239,9 @@ class Studio(QMainWindow):
                     picture, matching = imported_narration.rank_picture(
                         movie, analysis, picture, cues, schedule, self.cache, model, gap, progress)
                     notices.append(matching)
+                original = picture
                 picture = self.screen_picture(movie, analysis, picture, gap, progress)
+                sections = relink_sections(sections, original, picture)
                 self.record_session(stage="narration synchronized", narration_samples=recording.frames,
                                     planned_samples=length, frames=sum(clip.frames for clip in picture),
                                     cue_count=len(cues), schedule=schedule,
@@ -2490,6 +2502,7 @@ class Studio(QMainWindow):
                 self.statusBar().showMessage("All selected source clips passed inspection.")
                 return
             self.record_edit()
+            self.script = relink_sections(self.script, clips, result)
             self.analysis, self.clips = analysis, result
             if synchronized:
                 self.voice_sync = dict(self.voice_sync, stamp=self.voice_edit_stamp())

@@ -245,3 +245,20 @@ and may need internet access to download the model on first use. Review and edit
 start/end seconds, then click OK to apply timing and place relevant approved images. Unmatched
 commentary remains available for manual timing. Private editing can use a project with unresolved
 movie rights. Publication export from Visual Editor still requires documenting the usage basis.
+
+## Confirming a film and repairing footage in v4.0.1
+
+In **Import → Edit metadata and graphic**, enter the feature's IMDb ID when known.
+It takes priority over a stored TMDB ID. Review the provider record before applying it.
+The editor checks reported runtime against the imported video, allowing five minutes or
+10 percent, whichever is larger. When runtime is unavailable, verify the edition manually.
+Changing the identity leaves downloaded assets in the project. Review mismatched images
+in Visual Editor. Metadata, poster downloads and search matches do not grant usage rights.
+
+In **Export → Repair Failed Clips**, check the current edit against cached analysis.
+The editor tries single replacements, shorter cuts totalling the same frame count,
+a local rebuild and an expanded search of analyzed footage. It preserves protected
+edits and stops with diagnostics when the constraints cannot be satisfied. Inspect
+any flagged locked or legacy group in Smart Editor. Save the repaired project to
+retain the new selection. Screening for logos, credits and promotions is heuristic.
+Review the output before publishing.
