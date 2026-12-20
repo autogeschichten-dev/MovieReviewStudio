@@ -1,0 +1,40 @@
+name: Publish verified V4.0.1 artifact
+on:
+  push:
+    branches: [distribution/v4.0.1]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: autogeschichten-dev/MovieReviewStudio
+      FILE: MovieReviewStudio-V4.0.1-Windows.zip
+    steps:
+      - name: Verify original artifact and extract Windows ZIP
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/git/ref/tags/v4.0.1 --jq .object.sha)" = 244e2ca2f5eea11ce5729d01eb3f03bb873cc471
+          gh api repos/$GH_REPO/actions/artifacts/17374614907/zip > artifact.zip
+          echo "dcddb8d522140c4ba1877dfdb56df25af1cdc58200f769c2a66bcddb9aa84964  artifact.zip" | sha256sum --check
+          unzip -p artifact.zip "$FILE" > "$FILE"
+          unzip -tq "$FILE"
+          unzip -Z1 "$FILE" | grep -Fx MovieReviewStudio/RUN_WINDOWS.bat
+          unzip -Z1 "$FILE" | grep -Fx MovieReviewStudio/MovieReviewStudio.exe
+          stat -c '%s bytes' "$FILE" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$FILE" | tee package.sha256 >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish original package
+        run: |
+          gh release create v4.0.1 "$FILE" --verify-tag --title 'Movie Review Studio V4.0.1' --notes "Download **$FILE**, extract the entire archive, and open **RUN_WINDOWS.bat**. Keep the extracted folder together.
+
+          Windows x64 package from [verified build 50647519953](https://github.com/autogeschichten-dev/MovieReviewStudio/actions/runs/50647519953).
+
+          Size in bytes — $(stat -c %s "$FILE")
+
+          SHA-256 — $(cut -d' ' -f1 package.sha256)"
+      - name: Download and compare published bytes
+        run: |
+          gh release download v4.0.1 --pattern "$FILE" --dir verified
+          cmp "$FILE" "verified/$FILE"
