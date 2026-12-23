@@ -136,6 +136,17 @@ class TargetDuration(QSpinBox):
         return state, text, position
 
 
+
+def confirm_metadata_override(parent, details):
+    dialog = QMessageBox(QMessageBox.Icon.Warning, "Review film metadata", details, parent=parent)
+    use_anyway = dialog.addButton("Use this metadata anyway", QMessageBox.ButtonRole.AcceptRole)
+    cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+    dialog.setDefaultButton(cancel)
+    dialog.setEscapeButton(cancel)
+    dialog.exec()
+    return dialog.clickedButton() is use_anyway
+
+
 class Studio(QMainWindow):
     def __init__(self, cache):
         super().__init__()
@@ -543,11 +554,18 @@ class Studio(QMainWindow):
                     lookup_tmdb(str(rows[labels.index(choice)]["id"]))
                 return
             previous = values()
-            film_identity.validate(data, previous, self.movie.duration if self.movie else 0)
             summary = " · ".join(data.get(name) or "unknown" for name in
                                  ("title", "year", "director", "runtime", "imdb_id"))
-            if QMessageBox.question(dialog, "Confirm film", f"{summary}\nUse this record and replace the displayed metadata?") != QMessageBox.StandardButton.Yes:
-                return
+            try:
+                film_identity.validate(data, previous, self.movie.duration if self.movie else 0)
+            except film_identity.MetadataUncertain as warning:
+                if not confirm_metadata_override(dialog, f"{summary}\n\n{warning}"):
+                    return
+            else:
+                if QMessageBox.question(
+                    dialog, "Confirm film", f"{summary}\nUse this record and replace the displayed metadata?"
+                ) != QMessageBox.StandardButton.Yes:
+                    return
             loaded.clear()
             same_record = any(data.get(k) and data[k] == self.film_card.get(k)
                               for k in ("imdb_id", "tmdb_id"))
@@ -663,8 +681,14 @@ class Studio(QMainWindow):
                         return
             if updated["imdb_id"] and not re.fullmatch(r"tt[0-9]{5,}", updated["imdb_id"]):
                 raise ValueError("Enter a valid IMDb ID.")
-            if self.movie and updated["runtime"] and updated["runtime"] != old.get("runtime"):
-                film_identity.validate({"runtime": updated["runtime"]}, {}, self.movie.duration)
+            # Provider records were confirmed in populate. Manual edits do not
+            # depend on the provider, even if a runtime differs.
+            if self.movie and updated["runtime"] not in {old.get("runtime"), loaded.get("runtime")}:
+                try:
+                    film_identity.validate({"runtime": updated["runtime"]}, {}, self.movie.duration)
+                except film_identity.MetadataUncertain as warning:
+                    if not confirm_metadata_override(self, str(warning)):
+                        return
             self.record_edit()
             self.film_card = updated
             self.title.setText(updated["title"])

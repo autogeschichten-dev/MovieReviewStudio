@@ -123,11 +123,20 @@ def tmdb_images(cache, film, key, *, probe=False, token=""):
         tmdb_connection(key, token)
     details = production.tmdb_details(cache, key, imdb=film.get("imdb_id", ""), tmdb=film.get("tmdb_id", ""),
                                       title=film.get("title", ""), year=image_research.release_year(film),
-                                      requester=request_json, token=token)
-    from .film_identity import validate
-    if image_research.release_year(details) != image_research.release_year(film):
+                                      requester=request_json, token=token, choices=bool(film.get("imdb_id")))
+    from .film_identity import MetadataUncertain, validate
+    if "choices" in details:
+        raise ValueError("The provider returned multiple image sources for this film.")
+    imdb = film.get("imdb_id", "").strip().lower()
+    matched_id = bool(imdb and imdb == (details.get("imdb_id") or "").lower())
+    if not matched_id and image_research.release_year(details) != image_research.release_year(film):
         raise ValueError("The TMDB record does not match the saved release year.")
-    validate(details, film)
+    try:
+        validate(details, film)
+    except MetadataUncertain:
+        # A saved IMDb ID identifies the image source across edition differences.
+        if not matched_id:
+            raise
     movie_id = details["tmdb_id"]
     url = f"https://api.themoviedb.org/3/movie/{movie_id}/images?" + urlencode(params)
     data = request_json(url, bearer=token) if token else request_json(url)

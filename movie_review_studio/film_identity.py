@@ -33,27 +33,48 @@ def minutes(value):
     return int(match[1] or 0) * 60 + int(match[2]) if match else 0
 
 
+class MetadataUncertain(ValueError):
+    """The user can confirm a record with inconclusive identity evidence."""
+
+
 def validate(record, expected, duration=0):
     imdb = expected.get("imdb_id", "").strip().lower()
-    if imdb and (not re.fullmatch(r"tt\d{5,}", imdb) or imdb != record.get("imdb_id")):
+    record_id = (record.get("imdb_id") or "").strip().lower()
+    if imdb and (not re.fullmatch(r"tt[0-9]{5,}", imdb) or record_id and imdb != record_id):
         raise ValueError("IMDb ID mismatch. Check the selected record.")
-    title = record.get("title", "")
-    if (record.get("type", "movie").lower() != "movie"
-            or re.search(r"\b(short|documentary)\b", record.get("genre", ""), re.I)
-            or re.search(r"\b(trailer|making[ -]of|behind the scenes|featurette)\b", title, re.I)):
-        raise ValueError("This record describes a documentary, short or promotional video.")
+    matched_id = bool(imdb and imdb == record_id)
     runtime = minutes(record.get("runtime"))
-    if duration and runtime and abs(runtime - duration / 60) > max(5, duration / 600):
-        raise ValueError(f"Runtime mismatch. The file is {duration / 60:.1f} minutes and this record is {runtime} minutes.")
-    if not imdb:
-        names = {key(expected.get(k, "")) for k in ("title", "original_title")} - {""}
-        aliases = {key(record.get(k, "")) for k in ("title", "original_title")}
-        aliases.update(key(alias) for alias in record.get("aliases", ()))
-        if names and not names.intersection(aliases):
-            raise ValueError("Film title mismatch. Enter a translated or original title, or confirm the IMDb ID.")
-        for field in ("year", "director"):
-            if expected.get(field) and record.get(field) and key(expected[field]) != key(record[field]):
-                raise ValueError(f"Film {field} mismatch. Check the record or use the IMDb ID.")
+    kind = (record.get("type") or "movie").strip().lower()
+    title = record.get("title", "")
+    bonus = re.search(r"\b(?:trailer|making[ -]of|behind[ -]the[ -]scenes|featurette|"
+                      r"bonus (?:material|feature)|promotional (?:video|film)|interview with)\b", title, re.I)
+    short = re.search(r"\bshort\b", record.get("genre", ""), re.I) or 0 < runtime <= 40
+    if not matched_id and (bonus or short or kind in {"episode", "series", "short", "trailer", "video game"}):
+        raise ValueError("This record appears to be a short, series entry or bonus material.")
+    warnings = []
+    if imdb and not record_id:
+        warnings.append("The provider did not return an IMDb ID.")
+    if bonus or short or kind not in {"movie", "film", "documentary", "tv movie"}:
+        warnings.append("The provider record may describe a different type of release.")
+    names = {key(expected.get(k, "")) for k in ("title", "original_title")} - {""}
+    aliases = {key(record.get(k, "")) for k in ("title", "original_title")}
+    aliases.update(key(alias) for alias in record.get("aliases", ()))
+    title_mismatch = bool(names and not names.intersection(aliases))
+    if not matched_id and title_mismatch:
+        warnings.append("Film title mismatch.")
+    for field in ("year", "director"):
+        if expected.get(field) and record.get(field) and key(expected[field]) != key(record[field]):
+            warnings.append(f"Film {field} mismatch.")
+    if duration and runtime:
+        imported_minutes = duration / 60
+        tolerance = max(8, imported_minutes * (.15 if matched_id else .10))
+        if abs(runtime - imported_minutes) > tolerance:
+            if not matched_id and title_mismatch and abs(runtime - imported_minutes) > imported_minutes * .25:
+                raise ValueError("The title and runtime identify a different film or bonus feature.")
+            warnings.append(f"Runtime mismatch. The file is {imported_minutes:.1f} minutes "
+                            f"and this record is {runtime} minutes.")
+    if warnings:
+        raise MetadataUncertain("\n".join(warnings))
 
 
 def change_card(old, new):

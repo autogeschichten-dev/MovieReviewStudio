@@ -111,8 +111,10 @@ def movie_details(cache, key, imdb_id):
              "synopsis": "Plot", "imdb_id": "imdbID"}
     fields = {name: found[field] for name, field in names.items()
               if found.get(field) and found[field] != "N/A"}
-    from .film_identity import validate
-    validate(dict(fields, type=found.get("Type", "movie")), {"imdb_id": imdb_id} if found.get("imdbID") else {})
+    if found.get("imdbID") and found["imdbID"].lower() != imdb_id.lower():
+        raise ValueError("IMDb ID mismatch. Check the selected record.")
+    if found.get("Type", "movie") != "movie":
+        fields["type"] = found["Type"]
     poster = lookup_poster(cache, found.get("Poster"))
     if poster:
         fields["poster"] = poster
@@ -177,7 +179,8 @@ def tmdb_details(cache, key, *, imdb="", tmdb="", title="", year="", requester=N
         values["runtime"] = f"{movie['runtime']} min"
     values["aliases"] = [row["title"] for row in movie.get("alternative_titles", {}).get("titles", []) if row.get("title")]
     from .film_identity import validate
-    validate(values, {"imdb_id": imdb, "title": title, "year": year})
+    if not choices:
+        validate(values, {"imdb_id": imdb, "title": title, "year": year})
     enriched = {name: value for name, value in values.items() if value}
     atomic_json(cache_path, enriched)
     return enriched
