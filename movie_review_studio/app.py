@@ -209,6 +209,7 @@ class Studio(QMainWindow):
         self.smart_page = QVBoxLayout()
         self.tabs.addTab(self.panel(self.smart_page), "Smart Editor")
         self.tabs.addTab(self.final_tab(), "Export")
+        self.tabs.addTab(self.shorts_tab(), "Shorts")
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -1828,6 +1829,71 @@ class Studio(QMainWindow):
             self.record_edit()
             self.visual = dict(self.visual, commentary=text)
             self.statusBar().showMessage("Commentary text imported. It will be aligned against narration timestamps.")
+
+    def shorts_tab(self):
+        layout = QVBoxLayout()
+        description = QLabel("Create vertical Shorts from a finished montage. "
+                             "Selection uses motion and audio activity. The full picture and existing audio are preserved.")
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        form = QFormLayout()
+        self.shorts_source = QLineEdit()
+        source_row = QHBoxLayout()
+        source_row.addWidget(self.shorts_source)
+        source_row.addWidget(self.button("Choose montage…", self.choose_shorts_source))
+        form.addRow("Montage MP4", source_row)
+        self.shorts_count = QSpinBox()
+        self.shorts_count.setRange(1, 10)
+        self.shorts_count.setValue(3)
+        form.addRow("Number of Shorts", self.shorts_count)
+        self.shorts_duration = QSpinBox()
+        self.shorts_duration.setRange(15, 60)
+        self.shorts_duration.setValue(30)
+        self.shorts_duration.setSuffix(" s")
+        form.addRow("Duration per Short", self.shorts_duration)
+        layout.addLayout(form)
+        layout.addWidget(self.button("Generate Shorts…", self.generate_shorts))
+        self.shorts_results = QComboBox()
+        self.shorts_results.setEnabled(False)
+        layout.addWidget(self.shorts_results)
+        self.shorts_play = self.button("Play selected Short", self.play_short)
+        self.shorts_play.setEnabled(False)
+        layout.addWidget(self.shorts_play)
+        layout.addStretch(1)
+        return self.panel(layout)
+
+    def choose_shorts_source(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose finished montage", "", "MP4 video (*.mp4)")
+        if path:
+            self.shorts_source.setText(path)
+
+    def play_short(self):
+        path = self.shorts_results.currentData()
+        if path:
+            self.load_player(Path(path), Path(path).name)
+
+    def generate_shorts(self):
+        from .shorts import generate
+
+        source = Path(self.shorts_source.text().strip())
+        if not source.is_file():
+            raise ValueError("Choose a finished montage MP4 first.")
+        folder = QFileDialog.getExistingDirectory(self, "Save Shorts in", str(source.parent))
+        if not folder:
+            return
+        count, duration = self.shorts_count.value(), self.shorts_duration.value()
+
+        def done(results):
+            self.shorts_results.clear()
+            for path, clip in results:
+                self.shorts_results.addItem(
+                    f"{path.name} · {clock(clip.start)} to {clock(clip.start + clip.duration)}", str(path))
+            self.shorts_results.setEnabled(True)
+            self.shorts_play.setEnabled(True)
+            self.statusBar().showMessage(f"Exported {len(results)} of {count} Shorts · {results[0][0].parent}")
+
+        self.background("Generating Shorts…",
+                        lambda progress: generate(source, Path(folder), count, duration, progress), done)
 
     def final_tab(self):
         layout = QVBoxLayout()
@@ -3848,6 +3914,7 @@ class Studio(QMainWindow):
             return output
 
         def exported(output):
+            self.shorts_source.setText(str(output))
             self.export_validation_status = "Passed"
             self.refresh()
             QMessageBox.information(self, "MP4 export complete", f"{output}\n{report_path}\n\n{note}")

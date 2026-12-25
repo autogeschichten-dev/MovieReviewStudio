@@ -28,6 +28,19 @@ The **Windows x64 package** GitHub Actions workflow tests the first-launch insta
 
 Each video segment is at most five seconds. A highlight keeps its source dialogue in order and uses short fades at the group's audio edges. Shot analysis, preview encoding, and export run in workers. Use **Cancel** to interrupt processing. The first montage or selected-clip preview may take time to encode. Qt stores the cache and `studio.log` in the app-local data directory, typically `%LOCALAPPDATA%\Movie Review Studio` on Windows.
 
+### Shorts from a finished montage
+
+Open **Shorts** and choose a montage MP4, or use the path filled in after exporting
+a review. Choose how many clips to produce and a duration between 15 and 60
+seconds, then click **Generate Shorts…** and pick an output folder. The editor
+ranks clips by motion and audio activity, avoids mostly black excerpts, and
+selects separate time ranges. If there is insufficient footage for the full batch,
+it exports as many suitable clips as fit.
+
+Each 1080×1920 MP4 retains the montage audio and fits the full picture inside the
+vertical frame, including captions already visible in the montage. Use **Play
+selected Short** to review an export. Each batch goes into a new output folder.
+
 ### Optional local dialogue evidence
 
 The editor uses timing from a same-name SRT/VTT file or an embedded text subtitle stream when available. For local speech transcription, set `MRS_WHISPER_CLI` and `MRS_WHISPER_MODEL` to your local whisper.cpp executable and model paths. Choose a multilingual model for automatic language detection. The app uses the resulting timestamps as dialogue cues. Without them, it uses audio activity and visual cues. These signals are heuristic and do not establish what a character says, how they feel, or the cultural meaning of a scene.
