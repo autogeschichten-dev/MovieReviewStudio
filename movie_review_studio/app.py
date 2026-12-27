@@ -1832,8 +1832,7 @@ class Studio(QMainWindow):
 
     def shorts_tab(self):
         layout = QVBoxLayout()
-        description = QLabel("Create vertical Shorts from a finished montage. "
-                             "Selection uses motion and audio activity. The full picture and existing audio are preserved.")
+        description = QLabel("Create a separate vertical review for each Short. Import a voiceover for each Short to set its duration automatically and replace the montage audio. Optional timed SRT captions.")
         description.setWordWrap(True)
         layout.addWidget(description)
         form = QFormLayout()
@@ -1850,8 +1849,35 @@ class Studio(QMainWindow):
         self.shorts_duration.setRange(15, 60)
         self.shorts_duration.setValue(30)
         self.shorts_duration.setSuffix(" s")
-        form.addRow("Duration per Short", self.shorts_duration)
+        form.addRow("Duration without voiceover", self.shorts_duration)
+        self.shorts_framing = QComboBox()
+        self.shorts_framing.addItem("Cinematic blurred background (preserve picture)", "blur")
+        self.shorts_framing.addItem("Fill screen (center crop)", "fill")
+        form.addRow("Vertical framing", self.shorts_framing)
         layout.addLayout(form)
+        self.shorts_audio_mode = QComboBox()
+        self.shorts_audio_mode.addItem("Separate voiceovers (one per Short)", True)
+        self.shorts_audio_mode.addItem("Keep montage audio", False)
+        layout.addWidget(self.shorts_audio_mode)
+        self.shorts_voice_rows = []
+        for i in range(10):
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(f"Short {i+1:02d}"))
+            voice = QLineEdit()
+            voice.setPlaceholderText("MP3 / WAV narration")
+            row_layout.addWidget(voice, 2)
+            row_layout.addWidget(self.button("Import voice", lambda field=voice: self.choose_short_asset(field, False)))
+            caption = QLineEdit()
+            caption.setPlaceholderText("Optional SRT")
+            row_layout.addWidget(caption, 1)
+            row_layout.addWidget(self.button("SRT", lambda field=caption: self.choose_short_asset(field, True)))
+            self.shorts_voice_rows.append((row, voice, caption))
+            layout.addWidget(row)
+        self.shorts_count.valueChanged.connect(self.refresh_shorts_voice_rows)
+        self.shorts_audio_mode.currentIndexChanged.connect(self.refresh_shorts_voice_rows)
+        self.refresh_shorts_voice_rows()
         layout.addWidget(self.button("Generate Shorts…", self.generate_shorts))
         self.shorts_results = QComboBox()
         self.shorts_results.setEnabled(False)
@@ -1861,6 +1887,20 @@ class Studio(QMainWindow):
         layout.addWidget(self.shorts_play)
         layout.addStretch(1)
         return self.panel(layout)
+
+    def refresh_shorts_voice_rows(self, *_):
+        separate = bool(self.shorts_audio_mode.currentData())
+        self.shorts_duration.setEnabled(not separate)
+        for index, (row, voice, _) in enumerate(self.shorts_voice_rows):
+            row.setVisible(index < self.shorts_count.value())
+            voice.setEnabled(separate)
+
+    def choose_short_asset(self, field, subtitle):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose timed subtitles" if subtitle else "Choose narration", "",
+            "SubRip (*.srt)" if subtitle else "Audio (*.mp3 *.wav *.m4a *.aac *.flac *.ogg)")
+        if path:
+            field.setText(path)
 
     def choose_shorts_source(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose finished montage", "", "MP4 video (*.mp4)")
@@ -1882,6 +1922,19 @@ class Studio(QMainWindow):
         if not folder:
             return
         count, duration = self.shorts_count.value(), self.shorts_duration.value()
+        rows = self.shorts_voice_rows[:count]
+        voices, captions = [], []
+        for index, (_, voice, caption) in enumerate(rows, 1):
+            if self.shorts_audio_mode.currentData():
+                path = Path(voice.text().strip())
+                if not path.is_file():
+                    raise ValueError(f"Import narration for Short {index:02d}, or select Keep montage audio.")
+                voices.append(path)
+            caption_path = caption.text().strip()
+            if caption_path and not Path(caption_path).is_file():
+                raise ValueError(f"Choose a valid SRT for Short {index:02d}.")
+            captions.append(Path(caption_path) if caption_path else None)
+        framing = self.shorts_framing.currentData()
 
         def done(results):
             self.shorts_results.clear()
@@ -1893,7 +1946,8 @@ class Studio(QMainWindow):
             self.statusBar().showMessage(f"Exported {len(results)} of {count} Shorts · {results[0][0].parent}")
 
         self.background("Generating Shorts…",
-                        lambda progress: generate(source, Path(folder), count, duration, progress), done)
+                        lambda progress: generate(source, Path(folder), count, duration, progress,
+                                                  voices=voices, subtitles=captions, framing=framing), done)
 
     def final_tab(self):
         layout = QVBoxLayout()
