@@ -506,6 +506,7 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
         brand_added = 0
         image_samples = []
         movie_intervals = []
+        restored_intervals = set()
         still_slots = {still.row + 1: still for still in stills}
         still_covered = {row for still in stills for row in range(still.row + 2, still.row + still.count + 1)}
         for index, entry in enumerate(entries, 1):
@@ -531,7 +532,10 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                 image_samples.append((still, part))
             else:
                 begin = entry.position + brand_added
-                movie_intervals.append((begin, begin + clip.frames, entry.edit_index))
+                interval = (begin, begin + clip.frames, entry.edit_index)
+                movie_intervals.append(interval)
+                if export_footage.text_restored(analysis, clip.start, clip.end):
+                    restored_intervals.add(interval)
             if not still and preview and cached.is_file():
                 shutil.copyfile(cached, part)
             elif not still:
@@ -634,6 +638,8 @@ def render(movie: Media, analysis: Analysis, clips: list[Clip], voice: Path | No
                 if full_quality:
                     plain = []
                     for start, end, index in movie_intervals:
+                        if (start, end, index) in restored_intervals:
+                            continue
                         if overlay_frames and start < overlay_start + overlay_frames and overlay_start < end:
                             plain.extend((a, b, index) for a, b in
                                          ((start, overlay_start), (overlay_start + overlay_frames, end)) if a < b)

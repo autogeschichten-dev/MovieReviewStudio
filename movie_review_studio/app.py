@@ -1,5 +1,5 @@
 """Qt desktop workflow for importing, editing, previewing and exporting one review."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event
 import os
@@ -18,6 +18,7 @@ from PySide6.QtGui import QImage, QDesktopServices, QKeySequence, QPixmap, QShor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QCheckBox, QInputDialog,
     QApplication, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QListView, QMainWindow, QMessageBox, QProgressBar, QScrollArea,
     QPushButton, QSlider, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QPlainTextEdit,
@@ -33,7 +34,7 @@ from .editor import SceneModel, Timeline, TrackLabels, thumbnail
 from .model import (DEFAULT_SOURCE_GAP, FIXED_GENERATION_MIN_SECONDS, FIXED_MAX_SECONDS, has_picture_gap, adjacent_conflict, overlaps, replacement, fragment_issues,
                     timeline_entries, timeline_validation_report, validate)
 from .motion import FilmGraphic, font_families, picture_insets
-from . import film_identity
+from . import film_identity, footage
 from .export_footage import relink_sections
 from .render import DEFAULT_QUALITY, QUALITY, Mix, dimensions, render, render_selection
 from .smart import AudioEvidence, LocalWhisper, assemble, audio_evidence, suggest_highlights
@@ -327,6 +328,15 @@ class Studio(QMainWindow):
         self.year.editingFinished.connect(self.confirm_import_identity)
         form.addRow("Title", self.title)
         form.addRow("Release year", self.year)
+        filter_row = QHBoxLayout()
+        self.text_filter = QCheckBox("Text & Credits Filter")
+        self.text_filter.setChecked(True)
+        self.text_filter.toggled.connect(self.change_text_filter)
+        filter_row.addWidget(self.text_filter)
+        self.rejected_count = QLabel("0 rejected")
+        filter_row.addWidget(self.rejected_count)
+        filter_row.addWidget(self.button("Review rejected clips…", self.review_rejected_clips))
+        form.addRow(filter_row)
         self.movie_label = QLabel("No movie imported")
         self.movie_label.setWordWrap(True)
         self.voice_label = QLabel("Optional")
@@ -381,6 +391,84 @@ class Studio(QMainWindow):
                          if c.start < first or c.end > end)
         return replace(scan, candidates=[c for c in scan.candidates if c.start >= first and c.end <= end],
                        rejected=(*scan.rejected, *excluded))
+
+    def change_text_filter(self, enabled):
+        if self.analysis is None or self.movie is None:
+            return
+
+        def restore_checkbox(message):
+            self.text_filter.blockSignals(True)
+            self.text_filter.setChecked(not enabled)
+            self.text_filter.blockSignals(False)
+            if message:
+                self.error(message)
+
+        self.background("Rechecking footage eligibility…",
+                        lambda progress: self.limit_analysis(
+                            analyze(self.movie, self.cache, progress), self.movie, self.movie_range),
+                        self.apply_text_analysis, on_error=restore_checkbox)
+
+    def apply_text_analysis(self, analysis):
+        self.analysis = analysis
+        self.invalidate_preview()
+        self.refresh()
+
+    def review_rejected_clips(self):
+        self.require_movie(True)
+        rows = [row for row in self.analysis.rejected if row["classification"] != "OUTSIDE_SOURCE_RANGE"]
+        if not rows:
+            self.statusBar().showMessage("No rejected footage in the current analysis.")
+            return
+        labels = [f'{i + 1}. {clock(row["start"] / self.movie.fps)}–{clock(row["end"] / self.movie.fps)}'
+                  f' · {row["classification"].replace("_", " ").title()}' for i, row in enumerate(rows)]
+        text, ok = QInputDialog.getItem(self, "Rejected footage", "Choose a source range", labels, editable=False)
+        if not ok:
+            return
+        row = rows[labels.index(text)]
+        dialog = QMessageBox(QMessageBox.Icon.Information, "Rejected footage", row["reason"], parent=self)
+        preview = dialog.addButton("Preview source", QMessageBox.ButtonRole.ActionRole)
+        restore = dialog.addButton("Restore clip", QMessageBox.ButtonRole.AcceptRole)
+        restore.setEnabled(row["classification"] in footage.TEXT_REJECTIONS
+                           and 0 < row["end"] - row["start"] <= int(5 * self.movie.fps))
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() is preview:
+            self.load_player(self.movie.path, text, source=True,
+                             position=max(0, round((row["start"] / self.movie.fps + self.analysis.offset) * 1000)))
+            self.browser_preview_token = round((row["end"] / self.movie.fps + self.analysis.offset) * 1000)
+        elif dialog.clickedButton() is restore:
+            self.background("Restoring a reviewed clip…",
+                            lambda progress: self.restore_text_rejection(row, progress), self.apply_text_analysis)
+
+    def restore_text_rejection(self, row, progress):
+        from bisect import bisect_right
+        from .export_footage import inspect_fragment
+        from .model import Clip
+
+        scan, movie = self.analysis, self.movie
+        start, end = row["start"], row["end"]
+        if row["classification"] not in footage.TEXT_REJECTIONS or not 0 < end - start <= 5 * movie.fps:
+            raise ValueError("Only text-related rejections up to five seconds can be restored.")
+        if any(start < other["end"] and other["start"] < end for other in scan.rejected
+               if other is not row and other["classification"] not in footage.TEXT_REJECTIONS):
+            raise ValueError("This range overlaps footage excluded by another check.")
+        if any(start < clip.end and clip.start < end for clip in scan.candidates):
+            raise ValueError("This range overlaps an existing candidate.")
+        seed = Clip(start, end, 0., (), (), (), shot=bisect_right(scan.shot_starts, start))
+        token = footage.text_filter_enabled.set(False)
+        try:
+            result = inspect_fragment(replace(movie, offset=scan.offset), seed, scan.frames)
+        finally:
+            footage.text_filter_enabled.reset(token)
+        if result:
+            raise ValueError(f"The clip still fails the footage check · {result}")
+        clip = fingerprint_highlight(movie, scan, start, end, cache=self.cache, candidate=seed)
+        key = source_cache_key(movie.path, self.cache)
+        path = self.cache / f"text-restored-{footage.FILTER_VERSION}-{key}.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        data.append(asdict(clip))
+        atomic_json(path, data)
+        return self.limit_analysis(analyze(movie, self.cache, progress), movie, self.movie_range)
 
     def movie_analysis(self, progress):
         fingerprint = source_fingerprint(self.movie.path)
@@ -1959,7 +2047,16 @@ class Studio(QMainWindow):
         self.cancel_button.show()
         self.cancel_button.setEnabled(True)
         self.statusBar().showMessage(message)
-        self.job = Job(operation)
+        enabled = self.text_filter.isChecked()
+
+        def with_filter(progress):
+            token = footage.text_filter_enabled.set(enabled)
+            try:
+                return operation(progress)
+            finally:
+                footage.text_filter_enabled.reset(token)
+
+        self.job = Job(with_filter)
         from .session_diagnostics import start
         try:
             self.session_report = start(self.cache, self.source_key, self.visual.get("workflow", "standard"), message,
@@ -3495,6 +3592,9 @@ class Studio(QMainWindow):
 
     def refresh(self):
         movie = self.movie
+        rejected = sum(row["classification"] != "OUTSIDE_SOURCE_RANGE"
+                       for row in getattr(self.analysis, "rejected", ()))
+        self.rejected_count.setText(f"{rejected} rejected")
         self.movie_label.setText(f"{(movie.original_path or movie.path).name}\n{movie.width} × {movie.height} · {float(movie.fps):.3f} FPS · {clock(movie.duration)}"
                                  if movie else "No movie imported")
         self.refresh_title()
@@ -3658,7 +3758,7 @@ class Studio(QMainWindow):
             else:
                 movie = inspect(source)
             analysis = analyze(movie, self.cache, progress)
-            recovery_cache = self.cache / f"picture-recovery-402-{source_cache_key(movie.path, self.cache)}.json"
+            recovery_cache = self.cache / f"picture-recovery-405-{source_cache_key(movie.path, self.cache)}.json"
             if recovery_cache.is_file():
                 from .analysis import recover_cached_picture
                 analysis = recover_cached_picture(movie, analysis, self.cache, progress)

@@ -7,6 +7,7 @@ on:
       - 'v4.0.2'
       - 'v4.0.3'
       - 'v4.0.4'
+      - 'v4.0.5'
       - 'stage1-windows-v*'
       - 'stage2-windows-v*'
       - 'stage3-windows-v*'
@@ -29,18 +30,20 @@ env:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: ${{ (inputs.release_tag || github.ref_name) == 'stage3-windows-v3.4.10' && 60 || 45 }}
+    timeout-minutes: ${{ ((inputs.release_tag || github.ref_name) == 'stage3-windows-v3.4.10' || github.ref_name == 'v4.0.5') && 60 || 45 }}
     steps:
       # Use the verified v4 packaging profile for this branch, but check out
       # the exact pushed SHA. A branch build only uploads an Actions artifact.
       - name: Configure v4.0.1 candidate
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/v4.0.1-stability' || github.ref == 'refs/tags/v4.0.2' || github.ref == 'refs/tags/v4.0.3' || github.ref == 'refs/tags/v4.0.4')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/v4.0.1-stability' || github.ref == 'refs/tags/v4.0.2' || github.ref == 'refs/tags/v4.0.3' || github.ref == 'refs/tags/v4.0.4' || github.ref == 'refs/tags/v4.0.5')
         shell: bash
         run: |
           echo "RELEASE_TAG=stage3-windows-v4.0.0-release" >> "$GITHUB_ENV"
           echo "REUSE_WINDOWS_MEDIA=true" >> "$GITHUB_ENV"
           echo "REUSE_LAME_MEDIA=true" >> "$GITHUB_ENV"
-          if [[ "$GITHUB_REF" == refs/tags/v4.0.4 ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v4.0.5 ]]; then
+            echo "ZIP_NAME=MovieReviewStudio-V4.0.5-Windows.zip" >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_REF" == refs/tags/v4.0.4 ]]; then
             echo "ZIP_NAME=MovieReviewStudio-V4.0.4-Windows.zip" >> "$GITHUB_ENV"
           elif [[ "$GITHUB_REF" == refs/tags/v4.0.3 ]]; then
             echo "ZIP_NAME=MovieReviewStudio-V4.0.3-Windows.zip" >> "$GITHUB_ENV"
@@ -307,7 +310,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v4.0.2 || "$GITHUB_REF" == refs/tags/v4.0.3 || "$GITHUB_REF" == refs/tags/v4.0.4 ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v4.0.2 || "$GITHUB_REF" == refs/tags/v4.0.3 || "$GITHUB_REF" == refs/tags/v4.0.4 || "$GITHUB_REF" == refs/tags/v4.0.5 ]]; then
             version=${GITHUB_REF#refs/tags/}
             set -euo pipefail
             package="MovieReviewStudio-V${version#v}-Windows.zip"

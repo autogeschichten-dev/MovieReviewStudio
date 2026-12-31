@@ -18,7 +18,7 @@ from .model import Clip, MAX_CLIP_SECONDS, Signature, adjacent_conflict, highlig
 
 WIDTH, HEIGHT = 320, 180
 FRAME_BYTES = WIDTH * HEIGHT * 3
-VERSION = "analysis-11"
+VERSION = "analysis-12"
 THUMBNAIL_VERSION = "analysis-6"
 
 
@@ -30,6 +30,7 @@ class Analysis:
     shot_starts: tuple[int, ...] = ()
     rejected: tuple[dict, ...] = ()
     recovered: tuple[int, ...] = ()
+    restored: tuple[tuple[int, int], ...] = ()
 
     def rejection_counts(self):
         from collections import Counter
@@ -104,17 +105,39 @@ def atomic_json(path: Path, payload):
             temporary.unlink(missing_ok=True)
 
 
+def apply_restorations(scan, cache, key):
+    if not footage.text_filter_enabled.get():
+        return scan
+    path = cache / f"text-restored-{footage.FILTER_VERSION}-{key}.json"
+    if not path.is_file():
+        return scan
+    try:
+        restored = [clip_from_dict(row) for row in json.loads(path.read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError, KeyError):
+        return scan
+    restored = [clip for clip in restored if not any(
+        clip.start < row["end"] and row["start"] < clip.end
+        for row in scan.rejected if row["classification"] not in footage.TEXT_REJECTIONS)]
+    ranges = {(clip.start, clip.end) for clip in restored}
+    return replace(scan, candidates=sorted(scan.candidates + restored, key=lambda clip: clip.start),
+                   rejected=tuple(row for row in scan.rejected
+                                  if (row["start"], row["end"]) not in ranges
+                                  or row["classification"] not in footage.TEXT_REJECTIONS),
+                   restored=tuple(sorted(ranges)))
+
+
 def analyze(media: Media, cache: Path, progress) -> Analysis:
     original = identity(media.path)
     key = source_cache_key(media.path, cache)
-    result_path = cache / f"{VERSION}-{key}.json"
+    result_path = cache / f"{VERSION}-{int(footage.text_filter_enabled.get())}-{key}.json"
     if result_path.exists():
         try:
             payload = json.loads(result_path.read_text(encoding="utf-8"))
             progress("Loaded cached shot analysis.")
-            return Analysis(payload["frames"], payload["offset"],
+            scan = Analysis(payload["frames"], payload["offset"],
                             [clip_from_dict(item) for item in payload["candidates"]],
                             tuple(payload["shot_starts"]), tuple(payload["rejected"]))
+            return apply_restorations(scan, cache, key)
         except (ValueError, KeyError, TypeError):
             progress("Rebuilding an unreadable analysis cache.")
     progress("Checking source frame timestamps…")
@@ -148,13 +171,8 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
             face_count = len(faces.detectMultiScale(gray, 1.18, 4, minSize=(25, 25))) if faces is not None and not faces.empty() else 0
             boundary = start < count * .12
             tail = start >= count * .78
-            left, top, right, bottom = footage.active_picture(samples)
-            observations = [footage.observe(cv2.resize(sample[top:bottom, left:right], (320, 180)))
-                            for sample in samples]
-            likely_card = sum(sample.flat and sample.central_text for sample in observations) * 2 >= len(observations)
-            text = footage.recognize(first_frame) if likely_card and not face_count else ""
-            category, reason = footage.classify(observations, boundary=boundary, tail=tail,
-                                                has_faces=face_count > 0, readable_text=text)
+            (category, reason), observations = footage.classify_frames(
+                samples, boundary=boundary, tail=tail, has_faces=face_count > 0)
             if category == "CLEAN_MOVIE_SCENE" and unusable >= .72 and not face_count and not any(
                     item.scene_structure for item in observations):
                 category, reason = "UNCERTAIN", "Insufficient picture detail across the candidate"
@@ -231,7 +249,7 @@ def analyze(media: Media, cache: Path, progress) -> Analysis:
         raise ValueError("The source changed during analysis. Import it again.")
     atomic_json(result_path, {"frames": count, "offset": offset, "candidates": [asdict(c) for c in candidates],
                               "shot_starts": shot_starts, "rejected": rejected})
-    return Analysis(count, offset, candidates, tuple(shot_starts), tuple(rejected))
+    return apply_restorations(Analysis(count, offset, candidates, tuple(shot_starts), tuple(rejected)), cache, key)
 
 
 
@@ -246,7 +264,7 @@ def recover_cached_picture(movie, scan, cache, progress):
            and 0 < row["end"] - row["start"] <= int(5 * movie.fps)]
     if not old:
         return scan
-    report = cache / f"picture-recovery-402-{source_cache_key(movie.path, cache)}.json"
+    report = cache / f"picture-recovery-405-{source_cache_key(movie.path, cache)}.json"
     try:
         saved = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError):

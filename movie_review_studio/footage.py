@@ -1,4 +1,5 @@
 """Conservative visual screening for automatic movie footage selection."""
+from contextvars import ContextVar
 from dataclasses import dataclass
 import re
 import shutil
@@ -7,6 +8,11 @@ import sys
 
 import cv2
 import numpy as np
+
+
+text_filter_enabled = ContextVar("text_filter_enabled", default=True)
+TEXT_REJECTIONS = frozenset({"TITLE_CARD", "END_CREDITS", "PRODUCTION_LOGO", "ADVERTISEMENT", "UNCERTAIN"})
+FILTER_VERSION = "405"
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,8 @@ class Evidence:
     display_lettering: bool = False
     empty_matte_ink: bool = False
     scene_structure: bool = False
+    flat_title: bool = False
+    large_center_text: bool = False
 
 
 def active_picture(frames):
@@ -54,7 +62,7 @@ def blank(gray):
 def observe(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
-    black = blank(gray)
+    black = blank(gray) and frame.max() < 82
     border = np.r_[gray[:height // 10].ravel(), gray[-height // 10:].ravel()]
     background = float(np.median(border))
     flat = np.mean(np.abs(gray.astype(np.int16) - background) < 20) > .72
@@ -112,8 +120,19 @@ def observe(frame):
     matte = (not structure and background < 27 and .001 < ink_ratio < .22 and field.size > gray.size * .58
              and float(field.std()) < 5.5 and float(np.percentile(field, 95)) < 30
              and (central or graphic or len(display_glyphs) >= 3 or len(centers) >= 2))
+    # Detect either text polarity on a flat field, including black on white.
+    contrast = np.abs(gray.astype(np.int16) - background)
+    contrast_mask = (contrast >= 48).astype(np.uint8)
+    _, _, letters, _ = cv2.connectedComponentsWithStats(contrast_mask)
+    glyphs = [(x, y, w, h) for x, y, w, h, area in letters[1:]
+              if 3 <= w <= 46 and 8 <= h <= 55 and 25 <= area <= 1600
+              and .18 <= w / h <= 1.6 and height * .19 <= y + h / 2 <= height * .77]
+    large_center_text = (len(glyphs) >= 4
+                         and max(x + w for x, y, w, h in glyphs) - min(x for x, y, w, h in glyphs) >= width * .38
+                         and sum(h >= height * .09 for x, y, w, h in glyphs) >= 4)
+    flat_title = flat and .007 <= contrast_mask.mean() <= .20 and large_center_text
     return Evidence(bool(black), tuple(int(row) for row in centers), central, bool(flat), bool(graphic),
-                    bool(bars), bool(display), bool(matte), bool(structure))
+                    bool(bars), bool(display), bool(matte), bool(structure), bool(flat_title), bool(large_center_text))
 
 
 def classify(samples, *, boundary, tail, has_faces, readable_text=""):
@@ -123,6 +142,14 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
         return "BLACK_FRAME", "Most samples contain no picture detail"
     if sum(frame.test_bars for frame in samples) * 5 >= len(samples) * 4:
         return "TEST_PATTERN", "Sustained technical color bars"
+    if not text_filter_enabled.get():
+        return "CLEAN_MOVIE_SCENE", "Text and credits screening is disabled"
+    text = readable_text.casefold()
+    promotional = re.search(r"\b(?:subscribe|visit our|sponsored|advertisement)\b|www\.", text)
+    if promotional and sum(frame.large_center_text for frame in samples) >= max(2, (len(samples) + 1) // 2):
+        return "ADVERTISEMENT", "Sustained large promotional lettering"
+    if sum(frame.flat_title for frame in samples) >= max(2, (len(samples) + 1) // 2):
+        return ("END_CREDITS" if tail else "TITLE_CARD", "Large central lettering on a flat field")
     # A hard exclusion above wins. For title-like text, use independently
     # visible scene structure even when no frontal face is detected.
     if sum(frame.scene_structure for frame in samples) * 2 >= len(samples):
@@ -162,6 +189,20 @@ def classify(samples, *, boundary, tail, has_faces, readable_text=""):
     if boundary:
         return "TITLE_CARD", "Persistent central lettering on a predominantly flat boundary shot"
     return "UNCERTAIN", "Persistent stand-alone text or logo with little scene detail"
+
+
+def classify_frames(frames, *, boundary=False, tail=False, has_faces=False, use_ocr=True):
+    """Classify several pictures after removing stable letterbox mattes."""
+    left, top, right, bottom = active_picture(frames)
+    pictures = [cv2.resize(frame[top:bottom, left:right], (320, 180)) for frame in frames]
+    samples = [observe(frame) for frame in pictures]
+    text = ""
+    if text_filter_enabled.get() and use_ocr and not has_faces:
+        likely = [i for i, item in enumerate(samples)
+                  if item.large_center_text or item.flat and item.central_text]
+        for index in dict.fromkeys(likely[:1] + likely[-1:]):
+            text += "\n" + recognize(pictures[index])
+    return classify(samples, boundary=boundary, tail=tail, has_faces=has_faces, readable_text=text), samples
 
 
 def recognize(frame):

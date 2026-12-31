@@ -28,6 +28,18 @@ The **Windows x64 package** GitHub Actions workflow tests the first-launch insta
 
 Each video segment is at most five seconds. A highlight keeps its source dialogue in order and uses short fades at the group's audio edges. Shot analysis, preview encoding, and export run in workers. Use **Cancel** to interrupt processing. The first montage or selected-clip preview may take time to encode. Qt stores the cache and `studio.log` in the app-local data directory, typically `%LOCALAPPDATA%\Movie Review Studio` on Windows.
 
+### Text & Credits Filter
+
+The Import tab enables text screening by default. It checks several frames per
+scene and uses local Tesseract OCR if installed and available on PATH. Use
+**Review rejected clips…** to see the source timestamps and reasons, preview a
+rejected clip, or restore a text-related false positive for that source.
+Black-frame and technical checks remain active. Changing the filter rechecks
+the source eligibility while keeping the current edit available.
+
+The filter also screens finished montage excerpts before selecting Shorts.
+The usual montage duration, source-gap and audio rules still apply.
+
 ### Shorts from a finished montage
 
 Open **Shorts** and choose a montage MP4, or use the path filled in after exporting

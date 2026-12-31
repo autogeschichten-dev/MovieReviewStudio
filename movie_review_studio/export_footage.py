@@ -43,21 +43,19 @@ def inspect_fragment(movie, clip, source_frames, measurements=None):
     for frame, gray in zip(active, pixels):
         if footage.blank(gray) and frame.max() < 82:
             return "BLACK_FRAME"
-    evidence = [footage.observe(cv2.resize(frame, size)) for frame in active[::step]]
-    # Cuts can straddle a title card for less than the normal sampling period.
-    for index in {0, len(active) - 1}:
-        sample = footage.observe(cv2.resize(active[index], size))
-        if sample.empty_matte_ink:
-            return "END_CREDITS" if clip.start >= source_frames * .78 else "TITLE_CARD"
+    indices = sorted(set(range(0, len(active), step)) | {len(active) - 1})
     face = False
-    if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in evidence):
-        detector = face_detector()
-        face = not detector.empty() and any(len(detector.detectMultiScale(
-            pixels[index], 1.18, 4, minSize=(25, 25))) for index in {0, clip.frames // 2})
-    category, _ = footage.classify(evidence, boundary=clip.start < source_frames * .12,
-                                   tail=clip.start >= source_frames * .78, has_faces=face,
-                                   readable_text=footage.recognize(active[clip.frames // 2])
-                                   if not face and any(item.flat and item.central_text for item in evidence) else "")
+    if footage.text_filter_enabled.get():
+        observations = [footage.observe(cv2.resize(active[index], size)) for index in indices]
+        if observations[0].empty_matte_ink or observations[-1].empty_matte_ink:
+            return "END_CREDITS" if clip.start >= source_frames * .78 else "TITLE_CARD"
+        if any(sample.flat and (sample.central_text or sample.card_graphic) for sample in observations):
+            detector = face_detector()
+            face = not detector.empty() and any(len(detector.detectMultiScale(
+                pixels[index], 1.18, 4, minSize=(25, 25))) for index in {0, clip.frames // 2})
+    (category, _), _ = footage.classify_frames(
+        [active[index] for index in indices], boundary=clip.start < source_frames * .12,
+        tail=clip.start >= source_frames * .78, has_faces=face)
     return None if category == "CLEAN_MOVIE_SCENE" else category
 
 
@@ -94,6 +92,10 @@ def relink_sections(sections, original, repaired):
     return result
 
 
+def text_restored(analysis, start, end):
+    return any(first <= start < end <= last for first, last in getattr(analysis, "restored", ()))
+
+
 def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, nonlinear=False, forced=None):
     result = list(clips)
     screened = {}
@@ -109,24 +111,29 @@ def repair(movie, analysis, clips, cache, min_gap, diagnostics, progress, *, non
         if key not in screened:
             recorded = next((row["classification"] for row in rejected
                              if clip.start < row["end"] and row["start"] < clip.end
-                             and row["classification"] != "OUTSIDE_SOURCE_RANGE"), None)
+                             and row["classification"] != "OUTSIDE_SOURCE_RANGE"
+                             and (footage.text_filter_enabled.get()
+                                  or row["classification"] not in footage.TEXT_REJECTIONS)), None)
             decoded = next((reason for (start, end), reason in forced.items()
                             if clip.start < end and start < clip.end), None)
-            known = decoded or recorded or ("PRODUCTION_LOGO" if clip.production_card else None)
+            restored = text_restored(analysis, *key)
+            known = decoded or recorded or (
+                "PRODUCTION_LOGO" if clip.production_card and footage.text_filter_enabled.get() and not restored else None)
             if known:
                 screened[key] = known
             else:
-                saved = cache / f"footage-v5-{source_key}-{clip.start}-{clip.end}.json"
-                if saved.is_file():
-                    try:
-                        screened[key] = json.loads(saved.read_text(encoding="ascii"))
-                    except (OSError, ValueError):
-                        screened[key] = inspect_fragment(movie, clip, analysis.frames)
-                else:
+                enabled = footage.text_filter_enabled.get() and not restored
+                saved = cache / f"footage-v6-{int(enabled)}-{source_key}-{clip.start}-{clip.end}.json"
+                try:
+                    screened[key] = json.loads(saved.read_text(encoding="ascii"))
+                except (OSError, ValueError):
                     from .analysis import atomic_json
-                    measured = inspect_fragment(movie, clip, analysis.frames)
+                    token = footage.text_filter_enabled.set(enabled)
+                    try:
+                        measured = inspect_fragment(movie, clip, analysis.frames)
+                    finally:
+                        footage.text_filter_enabled.reset(token)
                     screened[key] = measured
-                    # A validated result can be reused with any editorial workflow.
                     if measured not in {"DECODE_ERROR", "INCOMPLETE_SOURCE"}:
                         atomic_json(saved, measured)
             if screened[key] and key in candidate_ranges:
@@ -327,12 +334,10 @@ def decoded_source_checks(path, clock, intervals, diagnostics):
         frames = dict(zip(samples, np.frombuffer(raw, dtype=np.uint8).reshape(-1, size[1], size[0], 3)))
         for group, (start, end, _) in zip(groups, batch):
             data = [frames[n] for n in group]
-            left, top, right, bottom = footage.active_picture(data)
-            evidence = [footage.observe(cv2.resize(frame[top:bottom, left:right], (320, 180))) for frame in data]
+            (category, _), evidence = footage.classify_frames(
+                data, tail=start >= clock.frames * .78, use_ocr=False)
             # Require repeated structural evidence on movie picture. Single black frames
             # and transitions are handled separately by the full-frame FFmpeg pass.
-            category, _ = footage.classify(evidence, boundary=False,
-                                           tail=start >= clock.frames * .78, has_faces=False)
             if category in {"TITLE_CARD", "END_CREDITS", "PRODUCTION_LOGO", "ADVERTISEMENT", "TEST_PATTERN"}:
                 raise DecodedFootageError(start, category,
                     f"Decoded MP4 contains text-only movie footage at {float(start / clock.fps):.3f} seconds.")
