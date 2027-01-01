@@ -208,6 +208,7 @@ jobs:
           if ($env:RELEASE_TAG -eq 'stage3-windows-v3.9.8') { Invoke-RegressionTests 'test_monochrome_recovery.py' }
           if ($env:RELEASE_TAG -eq 'stage3-windows-v3.9.9-win64') { Invoke-RegressionTests 'test_source_isolation.py' }
           if ($env:RELEASE_TAG -eq 'stage3-windows-v4.0.0-release') { Invoke-RegressionTests 'test_allocation_capacity.py' }
+          if ($env:GITHUB_REF -eq 'refs/tags/v4.0.6') { Invoke-RegressionTests 'test_shorts.py' }
           Invoke-RegressionTests 'test*.py'
 
       - name: Smoke test the dependency-installing Windows launcher

@@ -157,7 +157,7 @@ def read_subtitles(path, duration):
 
 
 def create_overlay(folder, duration, subtitle, brand):
-    # PNG sequence avoids libass and drawtext dependencies in the bundled Windows FFmpeg.
+    # Uncompressed TGA keeps alpha without the Windows build needing zlib or libass.
     from PIL import Image, ImageDraw, ImageFont
     font_path = Path(__file__).parent / "assets" / "fonts" / "Inter.ttf"
     def font(size):
@@ -182,7 +182,7 @@ def create_overlay(folder, duration, subtitle, brand):
             draw.multiline_text((515,1490), "\n".join(lines), anchor="mm", align="center",
                                 font=font(fs), fill="white", stroke_width=3, stroke_fill="black",
                                 spacing=9)
-        last = f"overlay-{index:04d}.png"
+        last = f"overlay-{index:04d}.tga"
         image.save(folder / last)
         records.extend((f"file '{last}'", f"duration {end-start:.6f}"))
     records.append(f"file '{last}'")
