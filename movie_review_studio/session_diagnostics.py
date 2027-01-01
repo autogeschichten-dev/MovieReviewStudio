@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from .planning import record
 
-VERSION = "4.0.5"
+VERSION = "4.0.6"
 
 
 def redact(message):

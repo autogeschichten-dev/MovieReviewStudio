@@ -42,16 +42,17 @@ The usual montage duration, source-gap and audio rules still apply.
 
 ### Shorts from a finished montage
 
-Open **Shorts** and choose a montage MP4, or use the path filled in after exporting
-a review. Choose how many clips to produce and a duration between 15 and 60
-seconds, then click **Generate Shorts…** and pick an output folder. The editor
-ranks clips by motion and audio activity, avoids mostly black excerpts, and
-selects separate time ranges. If there is insufficient footage for the full batch,
-it exports as many suitable clips as fit.
+Open **Shorts** and choose a montage MP4, or use the path filled in after
+exporting a review. Set the clip count and default duration. Each row accepts
+its own MP3 or WAV voiceover and optional UTF-8 SRT captions. A voiceover replaces
+the montage audio for that clip and sets its length. Empty voiceover slots keep
+the montage audio and default duration. SRT times are relative to the Short.
 
-Each 1080×1920 MP4 retains the montage audio and fits the full picture inside the
-vertical frame, including captions already visible in the montage. Use **Play
-selected Short** to review an export. Each batch goes into a new output folder.
+Choose full-picture fit, a blurred background, or center crop. **Generate
+Shorts…** creates 1080×1920 previews inside the app. Use **Play selected Short**
+to review them. **Export Selected…** and **Export All…** open the folder picker
+and save the reviewed files in a new subfolder.
+
 
 ### Optional local dialogue evidence
 

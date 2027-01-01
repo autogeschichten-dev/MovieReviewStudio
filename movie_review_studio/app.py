@@ -152,6 +152,7 @@ class Studio(QMainWindow):
     def __init__(self, cache):
         super().__init__()
         self.cache = cache
+        self.shorts_preview_batch = None
         self.project_path = None
         self.project_id = uuid4().hex
         self.export_diagnostics = None
@@ -1920,8 +1921,7 @@ class Studio(QMainWindow):
 
     def shorts_tab(self):
         layout = QVBoxLayout()
-        description = QLabel("Create vertical Shorts from a finished montage. "
-                             "Selection uses motion and audio activity. The full picture and existing audio are preserved.")
+        description = QLabel("Create a separate vertical review for each Short. Import a voiceover for each Short to set its duration automatically and replace the montage audio. Optional timed SRT captions.")
         description.setWordWrap(True)
         layout.addWidget(description)
         form = QFormLayout()
@@ -1938,8 +1938,40 @@ class Studio(QMainWindow):
         self.shorts_duration.setRange(15, 60)
         self.shorts_duration.setValue(30)
         self.shorts_duration.setSuffix(" s")
-        form.addRow("Duration per Short", self.shorts_duration)
+        form.addRow("Duration without voiceover", self.shorts_duration)
+        self.shorts_framing = QComboBox()
+        self.shorts_framing.addItem("Fit full picture (black background)", "fit")
+        self.shorts_framing.addItem("Cinematic blurred background (preserve picture)", "blur")
+        self.shorts_framing.addItem("Fill screen (center crop)", "fill")
+        form.addRow("Vertical framing", self.shorts_framing)
         layout.addLayout(form)
+        self.shorts_brand = QCheckBox("Add UNSPOKEN label")
+        layout.addWidget(self.shorts_brand)
+        self.shorts_voice_rows = []
+        inputs = QVBoxLayout()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.panel(inputs))
+        scroll.setMinimumHeight(112)
+        for i in range(10):
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(f"Short {i+1:02d}"))
+            voice = QLineEdit()
+            voice.setPlaceholderText("MP3 / WAV narration")
+            row_layout.addWidget(voice, 2)
+            row_layout.addWidget(self.button("Import voice", lambda field=voice: self.choose_short_asset(field, False)))
+            caption = QLineEdit()
+            caption.setPlaceholderText("Optional SRT")
+            row_layout.addWidget(caption, 1)
+            row_layout.addWidget(self.button("SRT", lambda field=caption: self.choose_short_asset(field, True)))
+            self.shorts_voice_rows.append((row, voice, caption))
+            inputs.addWidget(row)
+        inputs.addStretch(1)
+        layout.addWidget(scroll)
+        self.shorts_count.valueChanged.connect(self.refresh_shorts_voice_rows)
+        self.refresh_shorts_voice_rows()
         layout.addWidget(self.button("Generate Shorts…", self.generate_shorts))
         self.shorts_results = QComboBox()
         self.shorts_results.setEnabled(False)
@@ -1947,8 +1979,26 @@ class Studio(QMainWindow):
         self.shorts_play = self.button("Play selected Short", self.play_short)
         self.shorts_play.setEnabled(False)
         layout.addWidget(self.shorts_play)
+        exports = QHBoxLayout()
+        self.shorts_export_selected = self.button("Export Selected…", lambda: self.export_shorts(False))
+        self.shorts_export_all = self.button("Export All…", lambda: self.export_shorts(True))
+        for button in (self.shorts_export_selected, self.shorts_export_all):
+            button.setEnabled(False)
+            exports.addWidget(button)
+        layout.addLayout(exports)
         layout.addStretch(1)
         return self.panel(layout)
+
+    def refresh_shorts_voice_rows(self, *_):
+        for index, (row, _, _) in enumerate(self.shorts_voice_rows):
+            row.setVisible(index < self.shorts_count.value())
+
+    def choose_short_asset(self, field, subtitle):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose timed subtitles" if subtitle else "Choose narration", "",
+            "SubRip (*.srt)" if subtitle else "Audio (*.mp3 *.wav)")
+        if path:
+            field.setText(path)
 
     def choose_shorts_source(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose finished montage", "", "MP4 video (*.mp4)")
@@ -1966,22 +2016,69 @@ class Studio(QMainWindow):
         source = Path(self.shorts_source.text().strip())
         if not source.is_file():
             raise ValueError("Choose a finished montage MP4 first.")
-        folder = QFileDialog.getExistingDirectory(self, "Save Shorts in", str(source.parent))
-        if not folder:
-            return
         count, duration = self.shorts_count.value(), self.shorts_duration.value()
+        rows = self.shorts_voice_rows[:count]
+        voices, captions = [], []
+        for index, (_, voice, caption) in enumerate(rows, 1):
+            voice_path = voice.text().strip()
+            if voice_path and (Path(voice_path).suffix.lower() not in {".mp3", ".wav"} or not Path(voice_path).is_file()):
+                raise ValueError(f"Choose a valid MP3 or WAV voiceover for Short {index:02d}.")
+            voices.append(Path(voice_path) if voice_path else None)
+            caption_path = caption.text().strip()
+            if caption_path and not Path(caption_path).is_file():
+                raise ValueError(f"Choose a valid SRT for Short {index:02d}.")
+            captions.append(Path(caption_path) if caption_path else None)
+        framing, brand = self.shorts_framing.currentData(), self.shorts_brand.isChecked()
+        pending = tempfile.TemporaryDirectory(prefix="shorts-preview-", dir=self.cache, ignore_cleanup_errors=True)
 
         def done(results):
+            self.clear_shorts_preview()
+            self.shorts_preview_batch = pending
             self.shorts_results.clear()
             for path, clip in results:
                 self.shorts_results.addItem(
                     f"{path.name} · {clock(clip.start)} to {clock(clip.start + clip.duration)}", str(path))
             self.shorts_results.setEnabled(True)
             self.shorts_play.setEnabled(True)
-            self.statusBar().showMessage(f"Exported {len(results)} of {count} Shorts · {results[0][0].parent}")
+            self.shorts_export_selected.setEnabled(True)
+            self.shorts_export_all.setEnabled(True)
+            self.play_short()
+            self.statusBar().showMessage(f"Generated {len(results)} of {count} Shorts. Review the previews before exporting.")
+
+        def failed(message):
+            pending.cleanup()
+            if message:
+                self.error(message)
 
         self.background("Generating Shorts…",
-                        lambda progress: generate(source, Path(folder), count, duration, progress), done)
+                        lambda progress: generate(source, Path(pending.name), count, duration, progress,
+                                                  voices=voices, subtitles=captions, framing=framing, brand=brand),
+                        done, on_error=failed)
+
+    def clear_shorts_preview(self):
+        if self.shorts_preview_batch is not None:
+            directory = Path(self.shorts_preview_batch.name)
+            playing = Path(self.player.source().toLocalFile())
+            if playing.is_relative_to(directory):
+                self.player.stop()
+                self.player.setSource(QUrl())
+            self.shorts_preview_batch.cleanup()
+            self.shorts_preview_batch = None
+
+    def export_shorts(self, all_shorts):
+        from .shorts import export_batch
+
+        indices = (range(self.shorts_results.count()) if all_shorts
+                   else [self.shorts_results.currentIndex()])
+        paths = [Path(path) for index in indices if (path := self.shorts_results.itemData(index))]
+        if not paths:
+            raise ValueError("Generate Shorts first.")
+        folder = QFileDialog.getExistingDirectory(self, "Save Shorts in")
+        if not folder:
+            return
+        self.background("Exporting Shorts…",
+                        lambda progress: export_batch(paths, Path(folder), progress),
+                        lambda target: self.statusBar().showMessage(f"Saved {len(paths)} Shorts · {target}"))
 
     def final_tab(self):
         layout = QVBoxLayout()
@@ -2159,6 +2256,7 @@ class Studio(QMainWindow):
             self.statusBar().showMessage("Wait for the current operation to finish.")
             event.ignore()
         else:
+            self.clear_shorts_preview()
             event.accept()
 
     def import_movie(self):
